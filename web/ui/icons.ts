@@ -7,6 +7,17 @@ import type { EventKind, ToolCategory } from "../../src/shared/events.ts";
 import { pixels } from "./dom.ts";
 
 const TOOLBAR = {
+  palette: [
+    "..#####..",
+    ".#.....#.",
+    "#..#.#..#",
+    "#.......#",
+    "#.#...#.#",
+    "#.......#",
+    ".#...##..",
+    "..##.##..",
+    "....#....",
+  ],
   camera: [
     "..###....",
     "#########",

@@ -27,16 +27,14 @@ test('live plan updates and reconnect preserve plans without claiming a turn or 
   assert.deepEqual(m.get('a').plan,updated);assert.equal(m.get('a').status,'tool_start');assert.equal(m.get('a').tool,'orca');assert.equal(m.get('a').toolCalls,0);assert.equal(m.get('a').lastTs,a.lastTs);
   assert.equal(boardViews(m.workers.values())[0].completed,1,'paused goal does not complete native tasks');
 });
-test('the plan shares the original TV while meeting windows occupy the former board bay',()=>{
+test('the plan shares the original TV and the room has no meeting bay',()=>{
  for(const w of [240,330,500,1000]){
    const main={x:0,y:0,w,h:198},p=roomPlan(main,null,main);
    assert.equal(p.whiteboard,undefined,'no second wall-mounted board');
-   assert.equal(p.meeting.x,p.main.x,'meeting wall is flush with the outer office boundary');
-   assert.equal(p.meeting.x+p.meeting.w,main.x,'meeting partition meets the original office boundary');
-   assert.ok(p.meeting.x+p.meeting.w<p.elevator.x);assert.ok(p.meeting.y+p.meeting.h<=main.h);
+   assert.equal(p.meeting,undefined);
    assert.equal(p.tv.y,10);assert.equal(p.tv.w,w>=460?132:100);assert.ok(p.tv.y+p.tv.h<WALL_H);
-   assert.equal(p.elevator.x,main.x+12);assert.equal(p.main.x+p.main.w,main.x+main.w);assert.equal(p.room.x,p.main.x);
-   const panes=p.windows.filter(r=>r.x<p.elevator.x);assert.ok(panes.length>=3);assert.ok(panes.every(r=>r.y===8&&r.h===WALL_H-14&&r.x>=p.meeting.x&&r.x+r.w<=p.meeting.x+p.meeting.w));
+   assert.equal(p.elevator.x,main.x+12);assert.deepEqual(p.main,main);assert.deepEqual(p.room,main);
+   assert.ok(p.windows.every(r=>r.x>=main.x&&r.x+r.w<=main.x+main.w));
  }
 });
 // Exercise the real modal with a small DOM stand-in; no browser or computer control.
@@ -56,15 +54,15 @@ test('whiteboard opens, switches coordinators, renders safe text and retains sel
   const select=ui.el.children.find(n=>n.tagName==='SELECT'&&n.attrs['aria-label']==='Orchestrator whiteboard');select.value='b';select.handlers.change[0]();assert.equal(chosen,'b');assert.match(text(ui.el),/Second/);
   assert.equal(ui.update([a,b]).owner.workerId,'b');
   ui.update([a]);assert.equal(select.value,'a');assert.match(text(ui.el),/Delivery/);
-  ui.update([]);assert.match(text(ui.el),/No connected orchestrator/);ui.hide();assert.equal(ui.isOpen(),false);
+  ui.update([]);assert.match(text(ui.el),/No connected leader/);ui.hide();assert.equal(ui.isOpen(),false);
   const malicious=worker('unsafe','run-x','coordinator',{plan:{goal:goal('<img src=x onerror=alert(1)>'),phases:[]}});
   ui.update([malicious]);ui.show();assert.match(text(ui.el),/<img src=x onerror=alert\(1\)>/,'displayed as a text node, never markup');
 });
 
-test('the meeting room dialog safely renders agenda, decisions and exact main participants',()=>{
- globalThis.HTMLElement=Node;globalThis.document={createElement:tag=>new Node(tag),activeElement:null};
- let selected;const ui=createWhiteboard({onChoose(){},onMeeting:key=>selected=key}),w=worker('main-12345678','run-a','coordinator');
- ui.update([w]);const meetings=[{id:'handoff',sourceId:'sandbox',ownerId:w.workerId,title:'<script>Meeting</script>',agenda:'Confirm contract',decision:'Tests before acceptance',participants:[w.workerId],updatedAt:new Date().toISOString()}];
- assert.equal(ui.setMeetings(meetings),'sandbox:handoff');ui.show();assert.match(text(ui.el),/Confirm contract/);assert.match(text(ui.el),/Tests before acceptance/);assert.match(text(ui.el),/coordinator/);assert.match(text(ui.el),/host/);
- assert.ok(!ui.el.children.some(n=>n.tagName==='SCRIPT'));ui.setMeetings([]);assert.match(text(ui.el),/No meeting in progress/);
+test('Multica leader board links a member on another host in the same squad issue',()=>{
+ const leader=worker('leader','squad-a:issue-a','leader',{workspaceId:'workspace-a',orchestration:{provider:'multica',role:'leader',taskId:'leader',teamId:'squad-a',runId:'squad-a:issue-a'}});
+ const member=worker('member','squad-a:issue-a','member',{workspaceId:'workspace-a',host:{kind:'ssh',id:'host-b',name:'Server'},orchestration:{provider:'multica',role:'member',taskId:'member',teamId:'squad-a',runId:'squad-a:issue-a',dispatchId:'member'}});
+ const other=worker('other','squad-a:issue-b','member',{orchestration:{provider:'multica',role:'member',taskId:'other',teamId:'squad-a',runId:'squad-a:issue-b',dispatchId:'other'}});
+ const foreign=worker('foreign','squad-a:issue-a','member',{workspaceId:'workspace-b',orchestration:{provider:'multica',role:'member',taskId:'foreign',teamId:'squad-a',runId:'squad-a:issue-a',dispatchId:'foreign'}});
+ assert.deepEqual(boardViews([leader,member,other,foreign])[0].workers.map(w=>w.workerId),['member']);
 });

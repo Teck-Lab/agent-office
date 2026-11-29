@@ -1,0 +1,8 @@
+{
+  "name": "@teck-lab/agent-office-omp",
+  "private": true,
+  "type": "module",
+  "omp": {
+    "extensions": ["./agent-office.mjs"]
+  }
+}

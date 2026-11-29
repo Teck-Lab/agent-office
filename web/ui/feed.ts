@@ -9,6 +9,7 @@ import { ago, describe, parseTs } from "./format.ts";
 import { glyph, icon } from "./icons.ts";
 import { agentName, hostBadge, hostName, isRemote, logo } from "./logos.ts";
 import type { OfficeModel } from "./state.ts";
+import { personName, waitingAgentName } from "./person-name.ts";
 
 const MAX_ROWS = 150;
 const BUCKETS = 30;
@@ -119,7 +120,9 @@ export function createFeed(opts: { onPick(workerId: string): void; onToggle(): v
     const w = model.get(e.workerId);
     const intern = !!(e.parentId || w?.parentId);
     const offlineNotice = !w && isRemote(e.host) && e.kind === "error";
-    const who = offlineNotice && isRemote(e.host) ? hostName(e.host.kind) : intern ? e.role || w?.role || "intern" : e.project || w?.project || "unknown";
+    const sleeper = waitingAgentName(e.workerId);
+    const who = sleeper ?? (offlineNotice && isRemote(e.host) ? hostName(e.host.kind) : e.agent === "omp" && (e.orchestration?.provider === "multica" || w?.orchestration?.provider === "multica")
+      ? personName(e.workerId) : intern ? e.role || w?.role || "intern" : e.agent === "omp" ? e.role || w?.role || e.project || w?.project || "unknown" : e.project || w?.project || "unknown");
     const ts = parseTs(e.ts);
     const agoEl = h("time", { class: "ago", text: ago(ts), attrs: { datetime: new Date(ts).toISOString() } });
     const countEl = h("span", { class: "row-count", text: "" });
@@ -134,7 +137,7 @@ export function createFeed(opts: { onPick(workerId: string): void; onToggle(): v
       "button",
       {
         class: "row-btn",
-        attrs: { type: "button", "aria-label": `${agentName(e.agent)}, ${who}: ${line.text}` },
+        attrs: { type: "button", "aria-label": `${sleeper ? "Multica" : agentName(e.agent)}, ${who}: ${line.text}` },
         on: { click: () => opts.onPick(meta.workerId) },
       },
       logo(e.agent, "row-logo"),

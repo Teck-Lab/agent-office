@@ -4,7 +4,6 @@
  */
 import css from "./ui/styles.css";
 import { createOfficeScene } from "./scene/index.ts";
-import {mountFloors} from "./ui/floors.ts";
 import { mountChrome } from "./ui/app.ts";
 import { connect } from "./ui/connection.ts";
 import { eventsUrl, redeemUnlock } from "./ui/control/token.ts";
@@ -23,7 +22,7 @@ function mountPoint(id: string): HTMLElement {
 adoptCss(css);
 const scene = createOfficeScene(mountPoint("office"));
 const chromeRoot=mountPoint("chrome");
-const chrome = mountFloors(chromeRoot,scene,mountChrome(chromeRoot, scene));
+const chrome = mountChrome(chromeRoot, scene);
 
 // Fresh from /unlock: the token first, so the very first snapshot already says "enabled". An
 // unlocked browser asks for the control plane alongside /events rather than after its snapshot.
@@ -32,6 +31,8 @@ void redeemUnlock().finally(() => {
   connect(() => eventsUrl(), {
     snapshot: (s) => chrome.load(s),
     event: (e) => chrome.apply(e),
+    approvals: (notices) => chrome.approvals(notices),
+    checks: (checks) => scene.setChecks?.(checks),
     state: (s, retryInMs) => chrome.connection(s, retryInMs),
     control: (name, data) => chrome.control(name, data),
   });

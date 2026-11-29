@@ -8,16 +8,18 @@ import {Handoffs,drawPersonalDesk} from './office-details.ts';
  * the office TV. Each activity is held on screen for a minimum time so fast
  * tool bursts stay readable. draw() emits y-sorted draw calls for the scene.
  */
-import type { AgentKind, Host, OfficeEvent, Snapshot, ToolCategory, WorkerState, OrcaCoordination, Placement } from "../../src/shared/events.ts";
+import type { AgentKind, Host, OfficeEvent, Snapshot, ToolCategory, WorkerState, Coordination, Placement, PlanReviewState } from "../../src/shared/events.ts";
 import { BRAND, HOST_BRAND, IDLE_MS, nativeFamilyIds } from "../../src/shared/events.ts";
 import {DEFAULT_VIEW,visualState,taskLabel,teamKey,completesGoal,type ViewPreferences} from './presentation.ts';
 import type {OfficePlan} from '../../src/shared/plan.ts';
-import { BRAND_ART, C, rgba, type ArtKey } from "./palette.ts";
+import { BRAND_ART, C, art, rgba, type ArtKey } from "./palette.ts";
 import {
   Layout, WALL_H, CORRIDOR_Y, DESK_W, SEAT_W, LAPTOP_DX, RUG_TOP,
   benchDX, deskTop, routeFromSeat, routeToSeat, type Block, type Pt, type Seat,
 } from "./layout.ts";
-import { lookFor, silhouette, sprite, SPRITE_FOOT, SPRITE_W, type Dir, type Look, type Pose } from "./sprites.ts";
+import { lookFor, angledPerson, silhouette, sprite, SPRITE_FOOT, SPRITE_W, type Dir, type Look, type Pose } from "./sprites.ts";
+import { furniture } from "./depth-art.ts";
+import { ANGLED_ACTOR_SCALE } from "./isometric.ts";
 import * as P from "./props.ts";
 import { podArt, podProps, SHOUT_MS, type Board } from "./room.ts";
 import { Fx } from "./fx.ts";
@@ -37,8 +39,9 @@ export interface Worker {
   project: string;
   host?: Host;
   placement?: Placement;
-  orchestration?: OrcaCoordination | null;
+  orchestration?: Coordination | null;
   plan?:OfficePlan|null;
+  planReview?:PlanReviewState;
   remote: boolean;
   cwd?: string;
   model?: string;
@@ -143,7 +146,15 @@ export function brandInk(agent: AgentKind): string {
 const isRemote = (h?: Host): h is Host => !!h && h.kind !== "local";
 const OFFLINE = /^remote offline/i;
 
-export interface DrawCall { y: number; fn: (g: CanvasRenderingContext2D) => void }
+export interface DrawCall {
+  y: number;
+  anchor: { x: number; y: number };
+  shade?: { w: number; d: number; alpha?: number };
+  fn: (g: CanvasRenderingContext2D) => void;
+}
+
+type AngledFigure = ReturnType<typeof angledPerson> & Pt;
+const seatedPose = (pose: Pose) => pose === "sit" || pose === "type" || pose === "think" || pose === "lean" || pose === "sleep";
 
 export class Crew {
   liveFeed=true;
@@ -158,7 +169,7 @@ export class Crew {
   activityState(w:Worker){return this.unavailable(w)?{kind:'disconnected',label:this.liveFeed?'Observer disconnected':'Live feed disconnected',color:'#f2c879'}:visualState(w,this.workers.values());}
   taskText(w:Worker){return taskLabel(w);}
   meetingMember(id:string){return this.meetingPositions.has(id);}
-  isCoffee(w:Worker,now:number){return this.preferences.ambience&&this.preferences.motion&&w.act==='idle'&&!w.needsHuman&&!this.meetingPositions.has(w.id)&&!this.visits.has(w.id)&&now-w.actSince>15000&&(Math.floor(now/1000)+w.seed%73)%73<5;}
+  isCoffee(w:Worker,now:number){return this.preferences.ambience&&this.preferences.motion&&w.act==='idle'&&!w.id.startsWith("multica-wait:")&&!w.needsHuman&&!this.meetingPositions.has(w.id)&&!this.visits.has(w.id)&&now-w.actSince>15000&&(Math.floor(now/1000)+w.seed%73)%73<5;}
   setAppearance(p:ViewPreferences){
     this.preferences=p;
     for(const w of this.workers.values())this.styleWorker(w);
@@ -286,12 +297,11 @@ export class Crew {
     if (down === this.offline.has(host.id)) return;
     if (down) {
       this.offline.add(host.id);
-      this.layout.ghostHost(host, agent);
     } else this.offline.delete(host.id);
     this.layout.setOffline(host.id, down, this.now());
   }
 
-  private spawn(e: Pick<OfficeEvent, "workerId" | "agent" | "project" | "parentId" | "role" | "cwd" | "model" | "host" | "placement" | "orchestration">, now: number, arrive: boolean): Worker {
+  private spawn(e: Pick<OfficeEvent, "workerId" | "agent" | "project" | "parentId" | "role" | "cwd" | "model" | "host" | "placement" | "orchestration" | "planReview">, now: number, arrive: boolean): Worker {
     const parent = e.parentId ? this.workers.get(e.parentId) : undefined;
     const intern = !!e.parentId;
     const host = e.host ?? parent?.host;
@@ -304,6 +314,7 @@ export class Crew {
     const seed = hash(e.workerId);
     const w: Worker = {
       id: e.workerId, agent: e.agent, project: e.project, host, placement, orchestration, remote, cwd: e.cwd, model: e.model, role: e.role, parentId: e.parentId,
+      planReview: e.planReview,
       intern, look: lookFor(e.workerId, e.agent, intern), seed, seat,
       x: seat.x, y: seat.y, dir: "up", path: [], speed: 44, walkDist: 0, walking: false, seated: true, stand: 0,
       act: "thinking", actSince: now, summary: "", summaryAt: 0, pending: null, needsHuman: false, show: null,
@@ -313,7 +324,7 @@ export class Crew {
       tp: null, toSeat: false,
     };
     if (arrive && remote) {
-      // beamed straight to the desk
+      // Cloud workers materialise beside their assigned desk.
       w.tp = { t0: now, out: false };
       this.fx.stars(seat.x, seat.y - 12, brandInk(e.agent));
     } else if (arrive) {
@@ -439,7 +450,9 @@ export class Crew {
       if(completesGoal(w.plan,e.plan)&&!this.completed.has(key)){
         this.completed.add(key);if(this.completed.size>512)this.completed.delete(this.completed.values().next().value!);if(this.preferences.celebrations){if(w.walking)this.pendingCheers.add(w.id);else this.startShow(w,'cheer',now);}
       }
-      w.plan=e.plan;return;
+      if(e.plan!==undefined)w.plan=e.plan;
+      if(e.planReview!==undefined)w.planReview=e.planReview;
+      return;
     }
     w.lastEventAt = now;
     if (e.cwd) w.cwd = e.cwd;
@@ -489,7 +502,8 @@ export class Crew {
         this.setAct(w, "waiting", e.summary || "needs you", now, true);
         break;
       case "idle":
-        this.setAct(w, "idle", undefined, now);
+        w.needsHuman = false;
+        this.setAct(w, "idle", e.summary, now);
         break;
       case "error":
         this.startShow(w, "alarm", now);
@@ -602,23 +616,35 @@ export class Crew {
     w.show = null;
     w.needsHuman = false;
     w.pending = null;
-    if (w.remote) {
-      // beam out from the desk
-      w.tp = { t0: now + 250, out: true };
-      w.path = [];
-      w.walking = false;
-      return;
+    w.tp = null;
+    w.carrying = true;
+    if (w.remote && (!Number.isFinite(w.x) || !Number.isFinite(w.y))) {
+      this.layout.update(0, now);
+      w.x = w.seat.x;
+      w.y = w.seat.y;
     }
-    w.carrying = !w.intern;
-    const door = { x: this.elevator.x, y: WALL_H + 1 };
-    const atSeat = !w.walking && Math.abs(w.x - w.seat.x) < 1;
-    w.leaveRoute = atSeat ? routeFromSeat(this.layout, w.seat, door) : [{ x: w.x, y: CORRIDOR_Y }, { x: door.x, y: CORRIDOR_Y }, door];
+    w.leaveRoute = this.routeOut(w);
     w.path = [];
     w.walking = false;
     w.toSeat = false;
     w.seated = false;
     // stand up and pack first
-    w.leaveAt = now + (w.intern ? 250 : 800);
+    w.leaveAt = now + 800;
+  }
+
+  private routeOut(w: Worker): Pt[] {
+    const atSeat = !w.walking && Math.abs(w.x - w.seat.x) < 1;
+    if (w.remote) {
+      const wing = this.layout.wing;
+      const edge = wing ? wing.x + wing.w + SPRITE_W : w.x + SPRITE_W * 2;
+      const lane = w.seat.laneY;
+      return atSeat && Number.isFinite(lane)
+        ? [{ x: w.seat.x, y: lane }, { x: edge, y: lane }]
+        : [{ x: edge, y: w.y }];
+    }
+    const door = { x: this.elevator.x, y: WALL_H + 1 };
+    return atSeat ? routeFromSeat(this.layout, w.seat, door)
+      : [{ x: w.x, y: CORRIDOR_Y }, { x: door.x, y: CORRIDOR_Y }, door];
   }
 
   private setAct(w: Worker, act: Act, summary: string | undefined, now: number, force = false) {
@@ -718,10 +744,12 @@ export class Crew {
       }
       if (w.leaveAt && now >= w.leaveAt) {
         w.leaveAt = 0;
+        // The Cloud wing may have been laid out after the end event arrived.
+        if (w.remote) w.leaveRoute = this.routeOut(w);
         this.walkTo(w, w.leaveRoute, () => {
           w.walking = false;
           w.dir = "up";
-          this.callElevator(this.now());
+          if (!w.remote) this.callElevator(this.now());
           w.gone = true;
         });
       }
@@ -743,6 +771,10 @@ export class Crew {
       if (w.walking) {
         if(this.preferences.motion)this.step(w,s);
         else if(w.path.every(p=>Number.isFinite(p.x)&&Number.isFinite(p.y))){const p=w.path.at(-1);if(p){w.x=p.x;w.y=p.y;}w.path=[];w.walking=false;const cb=w.onArrive;w.onArrive=undefined;cb?.();}
+      }
+      if (w.remote && w.leaving && this.layout.wing) {
+        const right = this.layout.wing.x + this.layout.wing.w;
+        w.alpha = clamp((right + SPRITE_W / 2 - w.x) / SPRITE_W, 0, 1);
       }
       const standing = w.walking || !w.seated || w.act === "waiting" || (w.show && w.show.kind !== "alarm" && this.showStanding(w, now));
       w.stand = clamp(w.stand + (standing ? 1 : -1) * s * 6, 0, 1);
@@ -818,6 +850,11 @@ export class Crew {
         w.nextFx = now + 300;
         return;
       case "idle": {
+        if (w.id.startsWith("multica-wait:")) {
+          if (w.seated) this.fx.zzz(w.x + 4, w.y - 24);
+          w.nextFx = now + 1100;
+          return;
+        }
         const mug = w.seat.kind === "main" ? w.seat.deskX + 3 : w.seat.x + 6;
         this.fx.steam(mug, w.seat.deskY - 4);
         if (now - w.actSince > SLEEP_AFTER && w.seated) this.fx.zzz(w.x + 4, w.y - 24);
@@ -902,6 +939,7 @@ export class Crew {
     }
     const visual=this.activityState(w);
     if(!w.walking&&!w.leaving&&!w.show){
+      if (w.seated && w.id.startsWith("multica-wait:")) return { pose: "sleep", dir: "up", frame: 0 };
       if(visual.kind==='blocked')return {pose:'think',dir:'down',frame:0};
       if(visual.kind==='waiting-team'||visual.kind==='paused')return {pose:'lean',dir:'up',frame:0};
       if(visual.kind==='review')return {pose:'think',dir:'up',frame:Math.floor(now/900)%2};
@@ -924,23 +962,39 @@ export class Crew {
   /** Where the worker's head is (world), for labels and bubbles. */
   headPos(w: Worker): Pt {
     const pose = this.pose(w, this.now());
-    const seated = pose.pose === "sit" || pose.pose === "type" || pose.pose === "think" || pose.pose === "lean" || pose.pose === "sleep";
+    const seated = seatedPose(pose.pose);
     const top = (seated ? 6 : 3) + (w.intern ? 2 : 0);
     return { x: Math.round(w.x), y: Math.round(w.y) - SPRITE_FOOT + top };
   }
 
+  angledFigure(w: Worker, now: number): AngledFigure {
+    const { pose, dir, frame } = this.pose(w, now);
+    const seated = seatedPose(pose) && w.seated && !w.walking;
+    const visiblePose = seatedPose(pose) && !seated ? "stand" : pose === "carry" && w.intern ? "walk" : pose;
+    const model = angledPerson(w.look, visiblePose, dir, this.preferences.motion ? frame : 0);
+    return { ...model, x: seated ? w.seat.x : w.x, y: seated ? w.seat.y : w.y };
+  }
+
   /** `asciiPass`: nothing; people and furniture are stamped as glyph figures instead. */
-  draw(out: DrawCall[], over: DrawCall[], now: number, asciiPass = false) {
+  draw(out: DrawCall[], over: DrawCall[], now: number, asciiPass = false, isometric = false) {
     this.dimFurniture = asciiPass;
     // ASCII stamps furniture as box-drawing glyphs (figures.ts); only rugs are sampled
     if (asciiPass) return;
     this.takeTurns(now);
-    for (const b of this.layout.blocks.values()) this.drawBlock(out, b, now);
+    for (const b of this.layout.blocks.values()) this.drawBlock(out, b, now, isometric);
     for (const w of this.workers.values()) {
-      const y = w.y;
-      out.push({ y: y + (w.walking ? 0.2 : 0), fn: (g) => this.drawWorker(g, w, now) });
-      if (!w.walking && !w.gone) over.push({ y, fn: (g) => this.drawOverhead(g, w, now) });
-      if (w.tp) over.push({ y: y + 0.1, fn: (g) => this.drawBeam(g, w, now) });
+      if (!Number.isFinite(w.x) || !Number.isFinite(w.y)) continue;
+      const figure = isometric ? this.angledFigure(w, now) : undefined;
+      const y = figure?.y ?? w.y;
+      const anchor = { x: figure?.x ?? w.x, y };
+      out.push({ y: y + (w.walking ? 0.2 : 0), anchor,
+        ...(isometric && !w.gone && !w.tp ? { shade: { w: 14, d: 7, alpha: w.alpha } } : {}),
+        fn: (g) => this.drawWorker(g, w, now, figure) });
+      if (!w.walking && !w.gone) {
+        const head = figure && { x: figure.x, y: figure.y + figure.bounds.top / ANGLED_ACTOR_SCALE };
+        over.push({ y, anchor, fn: (g) => this.drawOverhead(g, w, now, head) });
+      }
+      if (w.tp) over.push({ y: y + 0.1, anchor, fn: (g) => this.drawBeam(g, w, now) });
     }
   }
 
@@ -972,7 +1026,7 @@ export class Crew {
     return id ? this.workers.get(id) : undefined;
   }
 
-  private drawBlock(out: DrawCall[], b: Block, now: number) {
+  private drawBlock(out: DrawCall[], b: Block, now: number, isometric: boolean) {
     const podKey = podArt(b);
     const a = b.alpha;
     const wrap = (fn: (g: CanvasRenderingContext2D) => void) => (g: CanvasRenderingContext2D) => {
@@ -987,7 +1041,7 @@ export class Crew {
       const key = b.zone === "local" && st.agent && st.agent !== b.agent ? (st.agent as ArtKey) : podKey;
       if (st.hot) {
         // a shared hot desk: just the bench, its laptops and stools
-        this.pushBench(out, wrap, st, key, b.agent, dx, dy, now);
+        this.pushBench(out, wrap, st, key, b.agent, dx, dy, now, isometric);
         continue;
       }
       const occ = this.occupant(st.main);
@@ -998,27 +1052,37 @@ export class Crew {
         const air = t > 550 && t < 1400 || t > 3850 && t < 4850;
         // Landed, the upturned desk lies in front of its worker: drawn after them.
         const down = t >= 1100 && t < 4300;
-        out.push({ y: air ? 1e5 : down ? dy + FLIP_OUT + 20 : dy + 4, fn: (g) => this.drawFlippingDesk(g, flipping, key, dx, dy, now) });
-        out.push({ y: air ? 1e5 + 1 : dy + 30, fn: (g) => this.drawFlyingMonitor(g, flipping, dx + 6, dy - 13, now) });
-      } else out.push({ y: dy + 14, fn: wrap((g) => this.drawDesk(g, key, b.agent, dx, dy, occ, !!seated, now)) });
-      const chairOff = occ ? Math.round(occ.stand * (flipping ? 9 : 7)) : 0;
+        out.push({ y: air ? 1e5 : down ? dy + FLIP_OUT + 20 : dy + 4, anchor: { x: dx + DESK_W / 2, y: dy + 14 }, fn: (g) => this.drawFlippingDesk(g, flipping, key, dx, dy, now) });
+        out.push({ y: air ? 1e5 + 1 : dy + 30, anchor: { x: dx + DESK_W / 2, y: dy + 14 }, fn: (g) => this.drawFlyingMonitor(g, flipping, dx + 6, dy - 13, now) });
+      } else out.push({ y: dy + 14, anchor: { x: dx + DESK_W / 2, y: dy + 14 }, shade: { w: DESK_W, d: 16, alpha: a },
+        fn: wrap((g) => this.drawDesk(g, key, b.agent, dx, dy, occ, !!seated, now, isometric)) });
+      const chairStand = occ ? isometric ? Math.max(0, 2 * occ.stand - 1) : occ.stand : 0;
+      const chairOff = Math.round(chairStand * (flipping ? 9 : 7));
       const sx = dx + DESK_W / 2 + chairOff, sy = dy + 26;
       const badge = b.zone === "cloud" && occ && !occ.leaving ? occ.agent : null;
-      out.push({ y: sy + 0.5, fn: wrap((g) => { P.chair(g, sx, sy, key, !(seated && occ!.stand < 0.5)); if (badge) P.chairBadge(g, sx, sy, badge); }) });
-      if (st.seats > 0) this.pushBench(out, wrap, st, key, b.agent, dx, dy, now);
+      const chairAnchor = { x: sx, y: sy };
+      out.push({ y: sy + (isometric ? -0.5 : 0.5), anchor: chairAnchor, shade: { w: 15, d: 10, alpha: a }, fn: wrap((g) => {
+        P.chair(g, sx, sy, key, !(seated && occ!.stand < 0.5), isometric);
+        if (badge && !isometric) P.chairBadge(g, sx, sy, badge);
+      }) });
+      if (isometric) out.push({ y: sy + 4, anchor: chairAnchor, fn: wrap(g => P.angledChairBack(g, sx, sy, key, badge ?? undefined)) });
+      if (st.seats > 0) this.pushBench(out, wrap, st, key, b.agent, dx, dy, now, isometric);
     }
     const col = b.zone === "cloud" && b.host && b.host.kind !== "local" ? brandInkHost(b) : brandInk(b.agent);
     for (const pr of podProps(b)) {
-      out.push({ y: pr.y, fn: wrap((g) => P.podProp(g, pr.kind, pr.x, pr.y, hash(b.key) + pr.x, now, col, !b.offline)) });
+      out.push({ y: pr.y, anchor: { x: pr.x, y: pr.y }, fn: wrap((g) => P.podProp(g, pr.kind, pr.x, pr.y, hash(b.key) + pr.x, now, col, !b.offline, isometric)) });
     }
     if (b.offline) {
       // the sandbox went away: the pod goes dark and shows a pulled plug
       out.push({
         y: Math.round(b.y) + b.h + 0.9,
+        anchor: { x: b.x + b.w / 2, y: b.y + RUG_TOP + 18 },
         fn: (g) => {
-          g.globalAlpha = 0.5 * a;
-          g.fillStyle = C.sv0;
-          g.fillRect(Math.round(b.x), Math.round(b.y) + RUG_TOP - 2, b.w, b.h - RUG_TOP + 2);
+          if (!isometric) {
+            g.globalAlpha = 0.5 * a;
+            g.fillStyle = C.sv0;
+            g.fillRect(Math.round(b.x), Math.round(b.y) + RUG_TOP - 2, b.w, b.h - RUG_TOP + 2);
+          }
           g.globalAlpha = a;
           P.unplugged(g, Math.round(b.x) + Math.round(b.w / 2) - 6, Math.round(b.y) + RUG_TOP + 18, now);
           g.globalAlpha = 1;
@@ -1027,7 +1091,30 @@ export class Crew {
     }
   }
 
-  private drawDesk(g: CanvasRenderingContext2D, key: ArtKey, agent: AgentKind, x: number, y: number, occ: Worker | undefined, seated: boolean, now: number) {
+  private drawDesk(g: CanvasRenderingContext2D, key: ArtKey, agent: AgentKind, x: number, y: number, occ: Worker | undefined, seated: boolean, now: number, isometric: boolean) {
+    const scr = occ && this.unavailable(occ) ? "off" : seated || (occ && !occ.leaving && occ.stand > 0) ? this.screenOf(occ, now) : occ && !occ.leaving ? "boot" : "off";
+    const screenAgent = occ?.agent ?? agent;
+    const typing = !!occ && !this.unavailable(occ) && seated && (occ.act === "edit" || occ.act === "bash" || occ.act === "other" || occ.act === "reply");
+    if (isometric) {
+      const model = furniture(g, { x: x + DESK_W / 2, y: y + 14 });
+      const style = art(key), h = 13, monitorX = x + 6, monitorY = y + 6;
+      model.table(x, y + 1, DESK_W, 17, h, style.desk[0], style.leg, style.desk[2]);
+      model.box(monitorX + 7, monitorY - 1, 10, 5, h, 2, style.bezel);
+      model.box(monitorX, monitorY - 2, 24, 3, h + 3, 15, style.bezel);
+      model.front(monitorX, monitorY + 1, h + 18, g => {
+        P.monitorFrame(g, 0, 0, key);
+        P.drawScreen(g, 2, 2, P.SCR_W, P.SCR_H, scr, screenAgent, now, occ?.seed ?? 0);
+        if (occ?.stickies) P.stickies(g, 0, 0, occ.stickies);
+      });
+      model.deck(x + 9, y + 10, h, g => P.keyboard(g, 0, 0, key, typing, now, occ?.seed ?? 0));
+      if (occ && !occ.leaving) {
+        model.front(x, y + 18, h + 10, g => {
+          if (this.preferences.personalDesks) drawPersonalDesk(g, occ, 0, 0);
+        });
+        model.deck(x + 3, y + 11, h, g => P.trinket(g, occ.trinkets[0], 0, 0, occ.seed, now));
+      }
+      return;
+    }
     const body = P.deskBody(key);
     P.floorShadow(g, x, y + 14, DESK_W, 6);
     const mx = x + 6, my = y - 13;
@@ -1036,11 +1123,8 @@ export class Crew {
     if (this.dimFurniture) g.globalAlpha = a0 * 0.55;
     g.drawImage(body.c, x, y);
     g.globalAlpha = a0;
-    const scr = occ && this.unavailable(occ) ? "off" : seated || (occ && !occ.leaving && occ.stand > 0) ? this.screenOf(occ, now) : occ && !occ.leaving ? "boot" : "off";
-    const screenAgent = occ?.agent ?? agent;
     P.monitorFrame(g, mx, my, key);
     P.drawScreen(g, mx + 2, my + 2, P.SCR_W, P.SCR_H, scr, screenAgent, now, occ?.seed ?? 0);
-    const typing = !!occ && !this.unavailable(occ) && seated && (occ.act === "edit" || occ.act === "bash" || occ.act === "other" || occ.act === "reply");
     P.keyboard(g, x + 9, y + 5, key, typing, now, occ?.seed ?? 0);
     if (occ && !occ.leaving) {
       if(this.preferences.personalDesks)drawPersonalDesk(g,occ,x,y);
@@ -1121,18 +1205,35 @@ export class Crew {
   }
 
   /** A station's intern bench (or a hot desk) and its stools, into the y-sorted pass. */
-  private pushBench(out: DrawCall[], wrap: (fn: (g: CanvasRenderingContext2D) => void) => (g: CanvasRenderingContext2D) => void, st: Block["stations"][number], key: ArtKey, agent: AgentKind, dx: number, dy: number, now: number) {
+  private pushBench(out: DrawCall[], wrap: (fn: (g: CanvasRenderingContext2D) => void) => (g: CanvasRenderingContext2D) => void, st: Block["stations"][number], key: ArtKey, agent: AgentKind, dx: number, dy: number, now: number, isometric: boolean) {
     const bx = dx + benchDX(st);
     const n = Math.max(1, st.seats);
     const occs = st.interns.slice(0, n).map((id) => this.occupant(id));
-    out.push({ y: dy + 15, fn: wrap((g) => this.drawBench(g, key, agent, bx, dy, n, occs, now, !!st.hot)) });
+    out.push({ y: dy + 15, anchor: { x: bx + n * SEAT_W / 2, y: dy + 15 }, shade: { w: n * SEAT_W, d: 12 },
+      fn: wrap((g) => this.drawBench(g, key, agent, bx, dy, n, occs, now, !!st.hot, isometric)) });
     for (let k = 0; k < n; k++) {
       const ix = bx + (SEAT_W >> 1) + k * SEAT_W, iy = dy + 25;
-      out.push({ y: iy + 0.5, fn: wrap((g) => P.stool(g, ix, iy, key)) });
+      out.push({ y: iy + (isometric ? -0.5 : 0.5), anchor: { x: ix, y: iy }, shade: { w: 12, d: 8 }, fn: wrap((g) => P.stool(g, ix, iy, key, isometric)) });
     }
   }
 
-  private drawBench(g: CanvasRenderingContext2D, key: ArtKey, agent: AgentKind, x: number, y: number, seats: number, occ: (Worker | undefined)[], now: number, hot = false) {
+  private drawBench(g: CanvasRenderingContext2D, key: ArtKey, agent: AgentKind, x: number, y: number, seats: number, occ: (Worker | undefined)[], now: number, hot: boolean, isometric: boolean) {
+    if (isometric) {
+      const width = seats * SEAT_W, h = 12;
+      const model = furniture(g, { x: x + width / 2, y: y + 15 });
+      const style = art(key);
+      model.table(x, y + 4, width, 14, h, hot ? style.desk[1] : style.desk[0], style.leg, style.desk[2]);
+      for (let k = 0; k < seats; k++) {
+        const o = occ[k], lx = x + LAPTOP_DX + k * SEAT_W;
+        const screen = o && !o.leaving && (o.seated || o.stand > 0) ? this.screenOf(o, now) : "off";
+        model.box(lx, y + 8, 10, 5, h, 1, style.laptop[1]);
+        model.front(lx, y + 8, h + 7, g => {
+          P.laptop(g, 0, 0, key);
+          P.drawScreen(g, 1, 1, 8, 5, screen, o?.agent ?? agent, now, o?.seed ?? 3);
+        });
+      }
+      return;
+    }
     const b = P.benchBody(key, seats, hot);
     P.floorShadow(g, x, y + 15, b.w, 5);
     g.drawImage(b.c, x, y);
@@ -1145,38 +1246,44 @@ export class Crew {
     }
   }
 
-  private drawWorker(g: CanvasRenderingContext2D, w: Worker, now: number) {
+  private drawWorker(g: CanvasRenderingContext2D, w: Worker, now: number, figure?: AngledFigure) {
     const { pose, dir, frame } = this.pose(w, now);
-    const spr = sprite(w.look, pose, dir, this.preferences.motion?frame:0);
-    const x = Math.round(w.x) - (SPRITE_W >> 1);
-    const y = Math.round(w.y) - SPRITE_FOOT;
+    const spr = figure?.image ?? sprite(w.look, pose, dir, this.preferences.motion ? frame : 0);
+    const scale = figure ? 1 / ANGLED_ACTOR_SCALE : 1;
+    const fx = figure?.x ?? Math.round(w.x), fy = figure?.y ?? Math.round(w.y);
+    const x = fx + (figure?.left ?? -(SPRITE_W >> 1)) * scale;
+    const y = fy + (figure?.top ?? -SPRITE_FOOT) * scale;
+    const width = (figure?.width ?? spr.w) * scale, height = (figure?.height ?? spr.h) * scale;
+    const top = figure ? fy + figure.bounds.top * scale : y + 2;
+    const bottom = figure ? fy + figure.bounds.bottom * scale : fy + 2;
     let alpha = clamp(w.alpha, 0, 1);
     if (this.unavailable(w)) alpha *= 0.55;
     // materialising: the sprite builds up from the feet (or dissolves from the head)
-    let clipTop = -1;
+    let clipTop: number | undefined;
     if (w.tp) {
       const p = clamp((now - w.tp.t0) / TP_MS, 0, 1);
       const reveal = w.tp.out ? 1 - easeInOutCubic(p) : easeInOutCubic(clamp((p - 0.15) / 0.75, 0, 1));
       if (reveal <= 0) return;
-      clipTop = Math.round(w.y) + 1 - Math.round(reveal * (SPRITE_FOOT + 2));
+      clipTop = bottom - reveal * (bottom - top);
     }
     g.globalAlpha = alpha;
-    if (clipTop >= 0) {
+    if (clipTop !== undefined) {
       g.save();
       g.beginPath();
-      g.rect(x - 2, clipTop, SPRITE_W + 4, Math.round(w.y) + 3 - clipTop);
+      g.rect(x - 2, clipTop, width + 4, bottom + 1 - clipTop);
       g.clip();
     }
-    g.fillStyle = "rgba(14,13,22,0.35)";
-    g.fillRect(x + 4, Math.round(w.y), 10, 1);
-    g.fillRect(x + 5, Math.round(w.y) + 1, 8, 1);
+    if (!figure) {
+      g.fillStyle = "rgba(14,13,22,0.35)";
+      g.fillRect(x + 4, Math.round(w.y), 10, 1);
+      g.fillRect(x + 5, Math.round(w.y) + 1, 8, 1);
+    }
     const sel = this.selected === w.id;
     const hov = this.hovered === w.id && !sel;
     const teammate = !sel && this.selected !== null && this.sameTeam(this.selected, w.id);
     if (sel) {
       const col = brandInk(w.agent);
       const k = Math.floor(now / 160) % 2;
-      const fx = Math.round(w.x), fy = Math.round(w.y);
       const rx = 9 + k, ry = 3;
       g.fillStyle = col;
       for (let i = -rx; i <= rx; i++) {
@@ -1189,34 +1296,37 @@ export class Crew {
       const col = sel || teammate ? brandInk(w.agent) : C.white;
       const sil = silhouette(spr, col);
       g.globalAlpha = (sel ? 0.75 + 0.25 * Math.sin(now * 0.008) : teammate ? 0.35 : 0.6) * alpha;
-      g.drawImage(sil.c, x - 1, y); g.drawImage(sil.c, x + 1, y); g.drawImage(sil.c, x, y - 1); g.drawImage(sil.c, x, y + 1);
+      g.drawImage(sil.c, x - 1, y, width, height); g.drawImage(sil.c, x + 1, y, width, height);
+      g.drawImage(sil.c, x, y - 1, width, height); g.drawImage(sil.c, x, y + 1, width, height);
       g.globalAlpha = alpha;
     }
-    const box = w.carrying && w.walking;
+    const box = !figure && w.carrying && w.walking;
     if (box && dir === "up") P.box(g, Math.round(w.x) - 5, Math.round(w.y) - 17);
-    g.drawImage(spr.c, x, y);
+    g.drawImage(spr.c, x, y, width, height);
     if (box && dir !== "up") P.box(g, Math.round(w.x) - 5, Math.round(w.y) - 13);
     // remote workers are a hologram away: now and then a scanline glitch rolls over them
     if (w.remote && !w.tp && !this.unavailable(w)) {
       const ph = (now + w.seed * 13) % 5200;
       if (ph < 140) {
-        const gy = y + 2 + Math.floor((ph / 140) * (SPRITE_FOOT - 2));
+        const gy = top + Math.floor((ph / 140) * (fy - top));
         const col = this.hostInk(w);
         g.globalAlpha = 0.85 * alpha;
-        g.drawImage(spr.c, 0, gy - y, SPRITE_W, 2, x + 1, gy, SPRITE_W, 2);
+        g.drawImage(spr.c, 0, (gy - y) * spr.h / height, spr.w, 2 * spr.h / height, x + 1, gy, width, 2);
         g.fillStyle = col;
         g.globalAlpha = 0.5 * alpha;
-        g.fillRect(x + 2, gy, SPRITE_W - 4, 1);
+        const scanX = figure ? fx + figure.bounds.left * scale : x + 2;
+        const scanWidth = figure ? (figure.bounds.right - figure.bounds.left) * scale : SPRITE_W - 4;
+        g.fillRect(scanX, gy, scanWidth, 1);
       }
     }
-    if (clipTop >= 0) {
+    if (clipTop !== undefined) {
       // the scan line at the build edge
       g.restore();
       g.globalAlpha = 0.9;
       g.fillStyle = C.white;
-      g.fillRect(x + 1, clipTop, SPRITE_W - 2, 1);
+      g.fillRect(fx - 7, clipTop, 14, 1);
       g.fillStyle = this.hostInk(w);
-      g.fillRect(x - 1, clipTop + 1, SPRITE_W + 2, 1);
+      g.fillRect(fx - 10, clipTop + 1, 20, 1);
     }
     g.globalAlpha = 1;
   }
@@ -1234,16 +1344,15 @@ export class Crew {
   }
 
   /** Bubbles and icons above the worker's head and monitor. */
-  private drawOverhead(g: CanvasRenderingContext2D, w: Worker, now: number) {
+  private drawOverhead(g: CanvasRenderingContext2D, w: Worker, now: number, head?: Pt) {
     if(this.unavailable(w))return;
     if (w.alpha < 0.9 || w.leaving || w.tp) return;
     g.globalAlpha = clamp((now - w.actSince) / 220, 0.25, 1);
-    this.overhead(g, w, now);
+    this.overhead(g, w, now, head);
     g.globalAlpha = 1;
   }
 
-  private overhead(g: CanvasRenderingContext2D, w: Worker, now: number) {
-    const h = this.headPos(w);
+  private overhead(g: CanvasRenderingContext2D, w: Worker, now: number, h = this.headPos(w)) {
     const m = this.monitorPos(w);
     const sh = w.show;
     if (sh?.kind === "flip") return;

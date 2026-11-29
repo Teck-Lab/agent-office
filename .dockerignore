@@ -1,0 +1,12 @@
+.git
+node_modules
+dist
+coverage
+*.log
+*.local.json
+.env
+.env.*
+*secret*.json
+*credentials*.json
+ingest.json
+producer.json

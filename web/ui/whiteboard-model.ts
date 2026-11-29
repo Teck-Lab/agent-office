@@ -6,13 +6,16 @@ export interface BoardView {
 }
 export function boardViews(workers: Iterable<WorkerState>): BoardView[] {
   const all=[...workers];
-  return all.filter(w=>!w.parentId && w.agent==='omp' && w.orchestration?.role==='coordinator')
+  return all.filter(w=>!w.parentId && w.agent==='omp' && ['coordinator','leader'].includes(w.orchestration?.role??''))
     .sort((a,b)=>a.workerId.localeCompare(b.workerId)).map(owner=>{
       const plan=owner.plan??null, tasks=plan?.phases.flatMap(p=>p.tasks)??[];
-      // Equal project names are not ownership. Match the exact host and Run.
+      // Equal project names are not ownership. Orca groups by host and Run;
+      // Multica's squad/issue run key can link members on different hosts.
       const run=owner.orchestration?.runId;
       const assigned=run?all.filter(w=>!w.parentId && w.workerId!==owner.workerId &&
-        w.orchestration?.role!=='coordinator' && w.orchestration?.runId===run && w.host?.id===owner.host?.id):[];
+        !['coordinator','leader','solo'].includes(w.orchestration?.role??'') &&
+        w.orchestration?.provider===owner.orchestration?.provider && w.orchestration?.runId===run &&
+        (owner.orchestration?.provider==='multica'?!!owner.workspaceId&&w.workspaceId===owner.workspaceId:w.host?.id===owner.host?.id)):[];
       return {owner,plan,workers:assigned,total:tasks.length,completed:tasks.filter(t=>t.status==='completed').length,
         blocked:tasks.filter(t=>t.status==='blocked').length,current:tasks.find(t=>t.status==='in_progress')?.content};
     });

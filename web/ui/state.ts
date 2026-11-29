@@ -4,7 +4,7 @@
  * actions and mood. The scene keeps its own state for drawing; this one only
  * feeds counters, the legend and the inspector, so it can stay small.
  */
-import { BRAND, nativeFamilyIds, type AgentKind, type EventKind, type Host, type OfficeEvent, type Snapshot, type ToolCategory, type WorkerState } from "../../src/shared/events.ts";
+import { BRAND, nativeFamilyIds, type AgentKind, type EventKind, type Host, type OfficeEvent, type PlanReviewState, type Snapshot, type ToolCategory, type WorkerState } from "../../src/shared/events.ts";
 import { parseTs } from "./format.ts";
 
 export interface Action {
@@ -16,6 +16,7 @@ export interface Action {
   summary?: string;
   isError?: boolean;
   role?: string;
+  planReview?: PlanReviewState;
 }
 
 export interface Worker extends WorkerState {
@@ -150,10 +151,12 @@ export class OfficeModel {
         cwd: e.cwd,
         model: e.model,
         role: e.role,
+        multicaAgentName: e.multicaAgentName,
         host: e.host,
         placement: e.placement,
         orchestration: e.orchestration,
         plan: e.plan,
+        planReview: e.planReview,
         status: SIGNALS.has(e.kind) ? "thinking" : e.kind,
         lastTs: e.ts,
         toolCalls: 0,
@@ -176,7 +179,9 @@ export class OfficeModel {
     if (e.cwd) w.cwd = e.cwd;
     if (e.model) w.model = e.model;
     if (e.plan !== undefined) w.plan = e.plan;
+    if (e.planReview !== undefined) w.planReview = e.planReview;
     if (e.role) w.role = e.role;
+    if (e.multicaAgentName) w.multicaAgentName = e.multicaAgentName;
     if (e.host) w.host = e.host;
     if (e.parentId) w.parentId = e.parentId;
     if (e.placement) w.placement = e.placement;
@@ -201,7 +206,7 @@ export class OfficeModel {
     } else if (e.kind === "thinking" || e.kind === "waiting" || e.kind === "idle" || e.kind === "prompt") {
       w.tool = undefined;
       w.category = undefined;
-      w.summary = undefined;
+      w.summary = e.kind === "idle" || e.kind === "waiting" ? e.summary : undefined;
     } else if (e.summary && e.kind !== "tool_end" && !SIGNALS.has(e.kind)) {
       w.summary = e.summary;
     }
@@ -250,7 +255,7 @@ export class OfficeModel {
 }
 
 function push(w: Worker, e: OfficeEvent): void {
-  if (e.kind === "thinking" || e.kind === "reply" || e.kind === "plan" || e.kind === "meeting" || e.kind === "usage" || (e.kind === "tool_end" && !e.isError)) return;
+  if (e.kind === "thinking" || e.kind === "reply" || (e.kind === "plan" && !e.planReview) || e.kind === "meeting" || e.kind === "usage" || (e.kind === "tool_end" && !e.isError)) return;
   w.history.push({
     seq: e.seq,
     ts: parseTs(e.ts),
@@ -260,6 +265,7 @@ function push(w: Worker, e: OfficeEvent): void {
     summary: e.summary,
     isError: e.isError,
     role: e.role,
+    planReview: e.planReview,
   });
   if (w.history.length > HISTORY) w.history.splice(0, w.history.length - HISTORY);
 }

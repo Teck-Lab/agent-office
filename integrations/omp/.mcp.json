@@ -1,0 +1,10 @@
+{
+  "mcpServers": {
+    "agent-office": {
+      "type": "stdio",
+      "command": "node",
+      "args": ["./lib/office-mcp.mjs"],
+      "cwd": "."
+    }
+  }
+}

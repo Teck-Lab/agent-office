@@ -5,13 +5,16 @@
  * retry gives up on HTTP errors, so we close and reconnect ourselves with
  * capped, jittered backoff.
  */
-import type { OfficeEvent, Snapshot } from "../../src/shared/events.ts";
+import type { ApprovalNotice, OfficeEvent, Snapshot } from "../../src/shared/events.ts";
+import type { WorkflowCheck } from "../../src/shared/workflow.ts";
 
 export type ConnState = "connecting" | "live" | "retrying" | "offline";
 
 export interface ConnHandlers {
   snapshot(s: Snapshot): void;
   event(e: OfficeEvent): void;
+  approvals?(notices: ApprovalNotice[]): void;
+  checks?(checks: WorkflowCheck[]): void;
   state(s: ConnState, retryInMs?: number): void;
   /** `control` (a ControlSession), `control_gone` ({id}), `control_info` (Partial<ControlInfo>). */
   control?(name: "control" | "control_gone" | "control_info", data: unknown): void;
@@ -58,6 +61,14 @@ export function connect(url: string | (() => string), on: ConnHandlers): { close
     es.addEventListener("office", (ev) => {
       const e = parse<OfficeEvent>((ev as MessageEvent<string>).data);
       if (e && typeof e.workerId === "string" && typeof e.kind === "string") on.event(e);
+    });
+    es.addEventListener("approvals", (ev) => {
+      const notices = parse<ApprovalNotice[]>((ev as MessageEvent<string>).data);
+      if (Array.isArray(notices)) on.approvals?.(notices);
+    });
+    es.addEventListener("ci", (ev) => {
+      const checks = parse<WorkflowCheck[]>((ev as MessageEvent<string>).data);
+      if (Array.isArray(checks)) on.checks?.(checks);
     });
     for (const name of ["control", "control_gone", "control_info"] as const) {
       es.addEventListener(name, (ev) => {

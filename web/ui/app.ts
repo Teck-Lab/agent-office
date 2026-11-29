@@ -5,18 +5,18 @@
  * load / apply / connection / control on what this returns.
  */
 import type { OfficeScene, RenderMode } from "../contract.ts";
-import { BRAND, type OfficeEvent, type Snapshot } from "../../src/shared/events.ts";
+import { BRAND, type ApprovalNotice, type OfficeEvent, type Snapshot } from "../../src/shared/events.ts";
 import { canRecord, record, ReplayBuffer, screenshot, type Recording } from "./capture.ts";
 import type { ConnState } from "./connection.ts";
 import { h } from "./dom.ts";
 import {createAppearance} from './appearance.ts';
-import {createWhiteboard} from "./whiteboard.ts";
 import { createFeed } from "./feed.ts";
 import { createInspector } from "./inspector.ts";
 import { agentName, hostLabel, isRemote } from "./logos.ts";
 import { cameraFlash, createConnPill, createEmpty, createHelp, createStreamHint } from "./overlays.ts";
 import { Sound } from "./sound.ts";
 import { OfficeModel } from "./state.ts";
+import { personName, waitingAgentName } from "./person-name.ts";
 import { Toasts } from "./toasts.ts";
 import { createToolbar } from "./toolbar.ts";
 import { createTopbar } from "./topbar.ts";
@@ -33,6 +33,7 @@ export interface Chrome {
   setFloorContext?(scoped:boolean):void;
   load(s: Snapshot): void;
   apply(e: OfficeEvent): void;
+  approvals(notices: ApprovalNotice[]): void;
   connection(state: ConnState, retryInMs?: number): void;
   /** `control`, `control_gone` or `control_info` from /events. */
   control(name: string, data: unknown): void;
@@ -81,6 +82,7 @@ export function mountChrome(root: HTMLElement, scene: OfficeScene): Chrome {
   const sound = new Sound();
   const toasts = new Toasts();
   const topbar = createTopbar({ onNeedsYou: nextWaiting });
+  const approvalNotice = h("div", { class: "approval-notice glass", attrs: { hidden: true, role: "status", "aria-live": "polite" } });
   const prefs = readPrefs();
   let selected: string | null = null;
   let scopedFloor=false;
@@ -101,14 +103,7 @@ export function mountChrome(root: HTMLElement, scene: OfficeScene): Chrome {
     }
   };
 
-  const whiteboard=createWhiteboard({onMeeting:key=>scene.setMeetingSelection?.(key),onChoose:()=>updateBoard()});
-  function updateBoard(){
-    const v=whiteboard.update(model.workers.values());
-    scene.setWhiteboard?.(v?{title:v.plan?.goal?.objective??'No native goal',current:v.current,completed:v.completed,total:v.total,blocked:v.blocked,state:v.plan?.goal?.status??'Awaiting goal'}:null);
-  }
-  scene.onWhiteboard?.(()=>whiteboard.show());
   const appearance=createAppearance(p=>scene.setAppearance?.(p));
-  const hoverInfo=h('div',{class:'office-hover',attrs:{hidden:true,role:'tooltip'}});
   const inspector = createInspector({ onClose: () => select(null), onFocus: (id) => safe(() => scene.focus(id)) });
   const feed = createFeed({ onPick: (id) => select(id, true), onToggle: () => setFeed(!feed.isOpen()) });
 
@@ -187,6 +182,7 @@ export function mountChrome(root: HTMLElement, scene: OfficeScene): Chrome {
     settings: () => (settings?.isOpen() ? closeSettings() : openSettings()),
     mode: setMode,
     crt: () => setCrt(!crt),
+    appearance: (anchor) => appearance.show(anchor),
     shot,
     rec: clipThat,
     full,
@@ -201,7 +197,7 @@ export function mountChrome(root: HTMLElement, scene: OfficeScene): Chrome {
   const hint = createStreamHint(() => setStream(false));
   const flashRoot = h("div", { class: "flash-root" });
 
-  root.append(appearance.el,appearance.tab,hoverInfo,whiteboard.el,whiteboard.tab,topbar.el, feed.el, feed.tab, inspector.el, panel.el, settingsSlot, toolbar.el, toasts.el, conn.el, empty.el, hint.el, hint.corner, sessionList.el, toolbar.tip, help.el, hireSlot, flashRoot);
+  root.append(appearance.el,topbar.el,approvalNotice, feed.el, feed.tab, inspector.el, panel.el, settingsSlot, toolbar.el, toasts.el, conn.el, empty.el, hint.el, hint.corner, sessionList.el, toolbar.tip, help.el, hireSlot, flashRoot);
 
   /*
    * Code before it is needed. The pointer on a worker the office started, or on a "Your agents"
@@ -212,14 +208,7 @@ export function mountChrome(root: HTMLElement, scene: OfficeScene): Chrome {
     const s = store.forWorker(workerId);
     if (s) prefetchViews([s.mode]);
   };
-  let hoverId:string|null=null;
-  const updateHover=(id:string|null)=>{
-    hoverId=id;
-    viewsFor(id);const w=model.get(id);hoverInfo.hidden=!w;
-    if(w){const tasks=w.plan?.phases.flatMap(p=>p.tasks)??[];const current=tasks.find(t=>t.status==='in_progress')??tasks.find(t=>t.status==='blocked');
-      hoverInfo.textContent=[w.orchestration?.role??w.role??w.agent,w.project,current?.content??w.plan?.goal?.objective??w.summary??'',current?.blocker??'',w.orchestration?.issue??'',w.parentId?'Helper of '+w.parentId:''].filter(Boolean).join('\n');}
-  };
-  scene.onHover?.(updateHover);
+  scene.onHover?.(viewsFor);
   toolbar.el.querySelector(".tb-sessions")?.addEventListener("pointerenter", () => prefetchViews([...new Set(store.list().map((s) => s.mode))]));
   const hireBtn = toolbar.el.querySelector(".tb-hire");
   for (const ev of ["pointerenter", "focus"]) {
@@ -264,13 +253,14 @@ export function mountChrome(root: HTMLElement, scene: OfficeScene): Chrome {
   function syncInsets(): void {
     const vw = window.innerWidth, vh = window.innerHeight;
     const gap = 8;
+    approvalNotice.style.top = `${topbar.el.offsetTop + topbar.el.offsetHeight + gap}px`;
     let top = 0, right = 0, bottom = 0, left = 0;
     // The inspector (a side panel, or a bottom sheet on a phone) comes and goes with a click:
     // the camera frames the selected worker clear of it, but the office isn't re-packed for it.
     const overlay = { top: 0, right: 0, bottom: 0, left: 0 };
     if (!streamMode) {
       // Room for one toast under the bar, so the big moments' toasts don't sit on the office.
-      top = topbar.el.offsetTop + topbar.el.offsetHeight + gap + (isPhone() ? 0 : TOAST_ROW);
+      top = topbar.el.offsetTop + topbar.el.offsetHeight + gap + (isPhone() ? (approvalNotice.hidden ? 0 : approvalNotice.offsetHeight + gap) : TOAST_ROW);
       bottom = Math.max(0, vh - toolbar.el.offsetTop + gap);
       if (!isPhone() && feed.isOpen()) right = Math.max(0, vw - feed.el.offsetLeft + gap);
       if (selected && model.get(selected) && !inspector.el.hidden) {
@@ -331,7 +321,7 @@ export function mountChrome(root: HTMLElement, scene: OfficeScene): Chrome {
   /* Panels hidden by CSS stay out of the tab order and the a11y tree. */
   function syncInert(): void {
     const phone = isPhone();
-    for (const el of [topbar.el, toolbar.el, inspector.el, empty.el, panel.el, settings?.el, appearance.tab, whiteboard.tab]) if (el) el.inert = streamMode;
+    for (const el of [topbar.el, toolbar.el, inspector.el, empty.el, panel.el, settings?.el]) if (el) el.inert = streamMode;
     feed.el.inert = streamMode || (!feed.isOpen() && !phone);
     feed.tab.inert = streamMode || feed.isOpen() || phone;
   }
@@ -349,7 +339,7 @@ export function mountChrome(root: HTMLElement, scene: OfficeScene): Chrome {
 
   function setStream(on: boolean): void {
     streamMode = on;
-    if(on){hoverInfo.hidden=true;appearance.el.close();}
+    if(on)appearance.el.close();
     safe(() => scene.setDirector?.(on));
     document.body.classList.toggle("stream", on);
     toolbar.tip.hidden = true;
@@ -563,8 +553,7 @@ export function mountChrome(root: HTMLElement, scene: OfficeScene): Chrome {
 
   function refreshEmpty(): void {
     if (model.loaded) {
-      if (model.workers.size === 0 && !model.demo && !scopedFloor) empty.show("empty");
-      else empty.hide();
+      empty.hide();
     } else if (connState === "offline") {
       empty.show("offline");
     }
@@ -578,7 +567,9 @@ export function mountChrome(root: HTMLElement, scene: OfficeScene): Chrome {
   function moments(e: OfficeEvent): void {
     const w = model.get(e.workerId);
     const project = w?.project || e.project || "an agent";
-    const who = `${project} · ${agentName(e.agent)}`;
+    const who = waitingAgentName(e.workerId) ??
+      (e.agent === "omp" && (e.orchestration?.provider === "multica" || w?.orchestration?.provider === "multica")
+        ? personName(e.workerId) : e.agent === "omp" && (e.role || w?.role) ? `${e.role || w?.role} · OMP` : `${project} · ${agentName(e.agent)}`);
     const brand = BRAND[e.agent]?.color;
     // the clip's caption for each big moment
     if (e.kind === "test_fail") replay.moment(`${who} flipped a table${e.summary ? ` — ${e.summary}` : ""}`, "#ff5a52");
@@ -666,7 +657,7 @@ export function mountChrome(root: HTMLElement, scene: OfficeScene): Chrome {
     if (t instanceof HTMLElement && (t.isContentEditable || /^(INPUT|TEXTAREA|SELECT)$/.test(t.tagName))) return;
     if (help.isOpen() && ev.key !== "?") return;
     if (hire?.isOpen()) return;
-    if (whiteboard.isOpen() || appearance.el.open) return;
+    if (appearance.el.open) return;
     if (ev.key === "Escape") {
       if (settings?.isOpen()) closeSettings();
       else if (panel.isOpen()) closePanel();
@@ -674,10 +665,8 @@ export function mountChrome(root: HTMLElement, scene: OfficeScene): Chrome {
       else if (selected) select(null);
       return;
     }
-    if (whiteboard.isOpen()) return;
     if (ev.repeat) return;
     const actions: Record<string, () => void> = {
-      b: () => whiteboard.show(),
       n: openHire,
       a: () => setMode(mode === "pixel" ? "ascii" : "pixel"),
       c: () => setCrt(!crt),
@@ -703,18 +692,16 @@ export function mountChrome(root: HTMLElement, scene: OfficeScene): Chrome {
   }, 1000);
 
   return {
-    clearSelection(){select(null);hoverId=null;hoverInfo.hidden=true;for(const timer of waitTimers.values())clearTimeout(timer);waitTimers.clear();flipped.clear();},
+    clearSelection(){select(null);for(const timer of waitTimers.values())clearTimeout(timer);waitTimers.clear();flipped.clear();},
     setFloorContext(scoped){if(scopedFloor!==scoped){scopedFloor=scoped;refreshEmpty();}},
     load(s) {
       // a (re)connect: the control plane may have changed while we were away
       void store.fromSnapshot(s.control);
       model.load(s);
-      scene.setMeetingSelection?.(whiteboard.setMeetings(s.meetings??[]));
-      updateBoard();
       safe(() => scene.load(s));
-      if(hoverId)updateHover(hoverId);
       topbar.setDemo(!!s.demo);
       topbar.update(model, false);
+      this.approvals(s.approvalNotices ?? []);
       feed.reset(s.recent.filter(e=>e.kind!=="host_status"), model);
       toasts.clear();
       refreshEmpty();
@@ -725,10 +712,7 @@ export function mountChrome(root: HTMLElement, scene: OfficeScene): Chrome {
       }
     },
     apply(e) {
-      if(e.meetings)scene.setMeetingSelection?.(whiteboard.setMeetings(e.meetings));
       const change = model.apply(e);
-      if(hoverId)updateHover(change.renamed?.from===hoverId?change.renamed.to:hoverId);
-      updateBoard();
       safe(() => scene.apply(e));
       if(e.kind==="host_status"){topbar.update(model,true);return;}
       if (panel.isOpen()) panel.workerEvent(e);
@@ -761,6 +745,15 @@ export function mountChrome(root: HTMLElement, scene: OfficeScene): Chrome {
       }
       moments(e);
       if (change.joined || change.left) refreshEmpty();
+    },
+    approvals(notices) {
+      const safe = notices.filter(n => n && typeof n.identifier === "string");
+      approvalNotice.hidden = safe.length === 0;
+      approvalNotice.textContent = safe.length === 1
+        ? `${safe[0]!.identifier} · plan approval needed`
+        : `${safe.length} plans awaiting approval`;
+      approvalNotice.title = safe.map(n => n.identifier).join("\n");
+      requestAnimationFrame(syncInsets);
     },
     control(name, data) {
       store.onEvent(name, data);

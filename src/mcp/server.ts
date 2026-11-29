@@ -19,6 +19,9 @@ import { agentFromClient, agentFromEnv } from "./clients.ts";
 import { createCooldown, createOutbox, sweepOutbox, userHome, type Cooldown, type Outbox } from "./outbox.ts";
 import { fetchSnapshot, findOffice } from "./office.ts";
 import { TOOLS, createHandlers, type ToolContext } from "./tools.ts";
+import packageInfo from "../../package.json";
+
+export const OFFICE_VERSION = packageInfo.version;
 
 export const MODERN_VERSIONS = ["2026-07-28"];
 export const LEGACY_VERSIONS = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
@@ -67,7 +70,7 @@ export interface McpServerOptions {
   cooldown?: Cooldown;
   findOffice?: () => Promise<number | null>;
   fetchSnapshot?: ToolContext["fetchSnapshot"];
-  meeting?: ToolContext["meeting"];
+  officeUrl?: ToolContext["officeUrl"];
   /** Write one serialized message (no newline). */
   send: (line: string) => void;
   log?: (msg: string) => void;
@@ -137,7 +140,7 @@ export function createMcpServer(opts: McpServerOptions): McpServer {
 
   const handlers = createHandlers({
     outbox,
-    meeting: opts.meeting,
+    officeUrl: opts.officeUrl,
     cooldown,
     now,
     cwd,

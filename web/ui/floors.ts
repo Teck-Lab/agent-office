@@ -45,6 +45,7 @@ export function mountFloors(root:HTMLElement,scene:OfficeScene,chrome:Chrome):Ch
   return {
     load(s){model.load(s);fresh=true;refresh();render();},
     apply(e){const result=model.apply(e);refresh();if(result.reload)render();else if(result.event)chrome.apply(result.event);},
+    approvals:notices=>chrome.approvals(notices),
     connection(s,retry){state=s;if(s!=='live')fresh=false;chrome.connection(s,retry);},
     control:(name,data)=>chrome.control(name,data),prime:()=>chrome.prime(),clearSelection:()=>chrome.clearSelection?.(),
   };

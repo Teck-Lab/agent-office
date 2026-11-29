@@ -7,7 +7,6 @@
  * ends up on a screen that might be recorded.
  */
 import { SUMMARY_MAX, type AgentKind, type AgentSignal } from "../shared/events.ts";
-import {cleanMeeting} from '../shared/meetings.ts';
 import { scrubText } from "../ingest/redact.ts";
 import type { Cooldown, Outbox } from "./outbox.ts";
 import { buildPeers } from "./peers.ts";
@@ -28,7 +27,6 @@ const TEXT_PROP = (what: string) => ({
 });
 
 export const TOOLS: ToolDef[] = [
-{"name":"office_meeting","title":"Meeting room","description":"List, start, join, update, leave or end a visual meeting. Main sessions only; native helpers stay at their desks. Invite through existing coordination; each participant joins itself. Only the host updates or ends it. Display only: never a planning or review gate.","inputSchema":{"type":"object","properties":{"action":{"type":"string","enum":["list","start","join","update","leave","end"]},"id":{"type":"string","pattern":"^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$"},"title":{"type":"string","maxLength":200},"agenda":{"type":"string","maxLength":200},"decision":{"type":"string","maxLength":200}},"required":["action"],"additionalProperties":false},"annotations":{"readOnlyHint":false,"destructiveHint":false,"openWorldHint":false}},
   {
     name: "office_status",
     title: "Set your office status",
@@ -56,11 +54,11 @@ export const TOOLS: ToolDef[] = [
     name: "office_peers",
     title: "Who else is working",
     description:
-      "See which other coding agents are working on this machine right now (Claude Code, Codex, Cursor, opencode, ... locally and in remote sandboxes): " +
+      "See which other coding agents are working in this office right now: " +
       "their project, what they are doing this second, their status line, the files they recently edited, and when they were last active. " +
       "Anyone in the same git repo as you is listed first with the files they touched. " +
       "Call it before editing files in a repo other agents may share, and before a big refactor, so you don't overwrite another agent's work. " +
-      "Read-only. Needs the office running on this machine (`npx theagentoffice`).",
+      "Read-only. The observer may be local or remotely hosted.",
     inputSchema: { type: "object", properties: {}, additionalProperties: false },
     annotations: { readOnlyHint: true, openWorldHint: false },
   },
@@ -157,7 +155,7 @@ export interface ToolContext {
   identity(): { agent?: AgentKind; client?: string };
   /** Port of the running office, or null. */
   findOffice(): Promise<number | null>;
-  meeting?(command: import('../shared/meetings.ts').MeetingCommand): ToolResult;
+  officeUrl?(): string;
   fetchSnapshot(port: number): Promise<import("../shared/events.ts").Snapshot | null>;
 }
 
@@ -182,16 +180,6 @@ function secs(ms: number): string {
 export function createHandlers(ctx: ToolContext): Record<string, (args: Record<string, unknown>) => Promise<ToolResult>> {
   const statusTimes: number[] = [];
   return {
-    async office_meeting(args){
-      if(args.action==='list'){
-        const port=await ctx.findOffice(),snap=port===null?null:await ctx.fetchSnapshot(port);
-        if(!snap)return {text:'Office unavailable; carry on with work.',isError:true};
-        return {text:JSON.stringify({meetings:snap.meetings??[],mainSessions:snap.workers.filter(w=>!w.parentId&&w.nativeKind==='main').map(w=>({workerId:w.workerId,role:w.role,run:w.orchestration?.runId}))})};
-      }
-      const command=cleanMeeting(args);
-      if(!command)return {text:'Use a valid action and short id; start also needs a title.',isError:true};
-      return ctx.meeting?.(command)??{text:'Meeting actions require the identity-aware OMP adapter.',isError:true};
-    },
     async office_status(args) {
       const text = scrubText(args.text);
       if (!text) return { text: 'office_status needs a short "text", e.g. "Writing the migration".', isError: true };
@@ -221,7 +209,7 @@ export function createHandlers(ctx: ToolContext): Record<string, (args: Record<s
       const snap = await ctx.fetchSnapshot(port);
       if (!snap) return { text: `The office on port ${port} didn't answer in time. Carry on; try again later if it matters.`, isError: true };
       const { agent } = ctx.identity();
-      const report = buildPeers(snap, { agent, cwd: ctx.cwd(), tool: "office_peers" }, { url: `http://127.0.0.1:${port}`, now: ctx.now() });
+      const report = buildPeers(snap, { agent, cwd: ctx.cwd(), tool: "office_peers" }, { url: ctx.officeUrl?.() || `http://127.0.0.1:${port}`, now: ctx.now() });
       return { text: report.text };
     },
 

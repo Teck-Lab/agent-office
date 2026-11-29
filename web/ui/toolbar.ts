@@ -15,6 +15,7 @@ export interface ToolbarActions {
   settings(): void;
   mode(m: RenderMode): void;
   crt(): void;
+  appearance(anchor: HTMLElement): void;
   shot(): void;
   rec(): void;
   full(): void;
@@ -114,6 +115,8 @@ export function createToolbar(act: ToolbarActions): Toolbar {
   const settings = button("settings", "gear", "Settings: logins, keys, cloud, service", "", act.settings, true);
   settings.append(lockBadge());
   const crt = button("crt", "crt", "CRT scanlines", "C", act.crt, true);
+  const appearance = button("appearance", "palette", "Office appearance", "", () => act.appearance(appearance));
+  appearance.setAttribute("aria-haspopup", "dialog");
   const shot = button("shot", "camera", "Screenshot (PNG)", "S", act.shot);
   const rec = button("rec", "record", "Clip that: save the last 15s", "R", act.rec, true);
   const ring = svgEl("svg", { class: "ring", viewBox: "0 0 36 36", "aria-hidden": "true" });
@@ -136,7 +139,7 @@ export function createToolbar(act: ToolbarActions): Toolbar {
     "nav",
     { class: "toolbar glass", attrs: { "aria-label": "Controls" } },
     group("Agents", "agents", hire, sessions),
-    group("View", "view", seg, crt),
+    group("View", "view", seg, crt, appearance),
     group("Capture", "capture", shot, rec),
     group("Display", "display", stream, full, sound),
     group("Panels", "panels", feed, settings, help),

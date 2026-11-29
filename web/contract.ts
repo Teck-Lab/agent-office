@@ -5,6 +5,7 @@
  * the canvas.
  */
 import type { OfficeEvent, Snapshot, WorkerState } from "../src/shared/events.ts";
+import type { WorkflowCheck } from "../src/shared/workflow.ts";
 
 export type RenderMode = "pixel" | "ascii";
 
@@ -13,6 +14,7 @@ export interface OfficeScene {
   load(snapshot: Snapshot): void;
   /** Fold one live event in: move, animate, spawn or remove workers. */
   apply(event: OfficeEvent): void;
+  setChecks?(checks: WorkflowCheck[]): void;
   setMode(mode: RenderMode): void;
   getMode(): RenderMode;
   /** CRT scanlines + bloom overlay. */
@@ -20,9 +22,6 @@ export interface OfficeScene {
   setFloor?(code:string,resetCamera?:boolean):void;
   setConnection?(state:"connecting"|"live"|"retrying"|"offline"):void;
   setAppearance?(prefs:import('./scene/presentation.ts').ViewPreferences):void;
-  setMeetingSelection?(key:string):void;
-  setWhiteboard?(summary: import("./scene/whiteboard.ts").WhiteboardSummary|null): void;
-  onWhiteboard?(cb:()=>void): void;
   /** Called when the user clicks a worker (null when clicking empty floor). */
   onSelect(cb: (workerId: string | null) => void): void;
   /** Called when the pointer moves onto a worker (or off one: null), so the chrome can get ready for a click. */

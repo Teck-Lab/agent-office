@@ -9,6 +9,7 @@ import {seasonAt,drawSeason} from './office-details.ts';
  */
 import { C, mix } from "./palette.ts";
 import { bitmap, clamp, hash, rng, type Bitmap } from "./util.ts";
+import { paintFace } from "./depth-art.ts";
 
 interface Key { h: number; top: string; mid: string; low: string; stars: number; lights: number; dark: number; haze: string }
 const KEYS: Key[] = [
@@ -66,7 +67,7 @@ function bucket(h: number) {
   return Math.floor(h * 12);
 }
 
-interface Building { x: number; w: number; h: number; roof: number; seed: number }
+interface Building { x: number; w: number; h: number; roof: number; seed: number; shade: number }
 
 export class Sky {
   private layers: { bm: Bitmap; par: number }[] = [];
@@ -76,8 +77,8 @@ export class Sky {
 
   constructor(private seed = 7) {}
 
-  private build(w: number, h: number, sky: SkyState) {
-    const key = `${w}x${h}|${bucket(sky.hour)}`;
+  private build(w: number, h: number, sky: SkyState, deep: boolean, rain: boolean) {
+    const key = `${w}x${h}|${bucket(sky.hour)}|${deep}|${rain}`;
     if (key === this.key) return;
     this.key = key;
     const r = rng(this.seed);
@@ -99,22 +100,33 @@ export class Sky {
       let x = -4;
       while (x < lw) {
         const bw = d.minW + Math.floor(rr() * (d.maxW - d.minW));
-        const bh = Math.floor(h * (d.minH + rr() * (d.maxH - d.minH)));
-        bs.push({ x, w: bw, h: bh, roof: Math.floor(rr() * 4), seed: Math.floor(rr() * 1e9) });
+        const bh = Math.floor(h * (d.minH + rr() * (d.maxH - d.minH)) * (deep && li === 0 ? 0.82 : 1));
+        bs.push({ x, w: bw, h: bh, roof: Math.floor(rr() * 6), seed: Math.floor(rr() * 1e9), shade: rr() });
         x += bw + (rr() < 0.3 ? 2 + Math.floor(rr() * 4) : 0);
       }
       const day = 1 - sky.lights;
       for (const b of bs) {
         const top = h - b.h;
-        g.fillStyle = d.col;
+        const facade = mix(d.col,li===0?sky.haze:C.ink2,b.shade*(li===0?.13:.18));
+        if (deep && li > 0) {
+          const end = b.x + b.w, step = li === 1 ? 2 : 4;
+          paintFace(g, mix(facade, C.ink, 0.28), [[end, top], [end + step, top - 2], [end + step, h - 2], [end, h]]);
+          paintFace(g, mix(facade, sky.low, 0.28), [[b.x, top], [b.x + step, top - 2], [end + step, top - 2], [end, top]]);
+        }
+        g.fillStyle = facade;
         g.fillRect(b.x, top, b.w, b.h);
-        // lit edge toward the sun / moon
-        g.fillStyle = mix(d.col, sky.low, 0.25);
+        // Sunward edge and a shaded return make the city read as buildings.
+        g.fillStyle = mix(facade, sky.low, 0.3);
         g.fillRect(b.x, top, 1, b.h);
+        if(li>0&&b.w>11){g.fillStyle=mix(facade,C.ink2,.23);g.fillRect(b.x+b.w-2,top,2,b.h);}
         // roofs: antenna, water tank, stepped crown
-        if (b.roof === 1) { g.fillStyle = d.col; g.fillRect(b.x + Math.floor(b.w / 2), top - 5, 1, 5); }
-        if (b.roof === 2 && b.w > 10) { g.fillStyle = d.col; g.fillRect(b.x + 2, top - 3, 5, 3); g.fillRect(b.x + 3, top - 4, 3, 1); }
-        if (b.roof === 3 && b.w > 8) { g.fillStyle = d.col; g.fillRect(b.x + 2, top - 2, b.w - 4, 2); }
+        g.fillStyle=facade;
+        if (b.roof === 1) g.fillRect(b.x + Math.floor(b.w / 2), top - 5, 1, 5);
+        if (b.roof === 2 && b.w > 10) { g.fillRect(b.x + 2, top - 3, 5, 3); g.fillRect(b.x + 3, top - 4, 3, 1); }
+        if (b.roof === 3 && b.w > 8) g.fillRect(b.x + 2, top - 2, b.w - 4, 2);
+        if (b.roof === 4 && b.w > 12) {g.fillRect(b.x+2,top-3,b.w-4,1);for(let px=b.x+3;px<b.x+b.w-2;px+=4)g.fillRect(px,top-2,1,2);}
+        if (b.roof === 5 && b.w > 12) {g.fillRect(b.x+Math.floor(b.w/2)-3,top-3,7,3);g.fillRect(b.x+Math.floor(b.w/2),top-6,1,3);}
+        if(li===2&&b.w>15){g.fillStyle=mix(facade,sky.low,.18);g.fillRect(b.x+3,top+2,1,b.h-4);}
         // windows
         const wr = rng(b.seed);
         for (let wy = top + 3; wy < h - 2; wy += 3) {
@@ -180,15 +192,26 @@ export class Sky {
   flash = 0;
   private nextBolt = 0;
 
-  draw(g: CanvasRenderingContext2D, wins: { x: number; y: number; w: number; h: number }[], room: { x: number; w: number }, top: number, height: number, sky0: SkyState, time: number, pan: number, rain = false, season:Parameters<typeof seasonAt>[0]='north', ambience=true) {
+  draw(g: CanvasRenderingContext2D, wins: { x: number; y: number; w: number; h: number }[], room: { x: number; w: number }, top: number, height: number, sky0: SkyState, time: number, pan: number, rain = false, season:Parameters<typeof seasonAt>[0]='north', ambience=true, deep = false) {
     if(!wins.length){this.flash=0;return;}
     // Paint every exposed pixel, including the taller cloud and meeting panes.
     // Keep one continuous skyline; foreground details use each group's sill.
     const bottom=Math.max(top+height,...wins.map(win=>win.y+win.h));
     top=Math.min(top,...wins.map(win=>win.y));height=bottom-top;
-    // rain greys the sky and hides sun and stars
-    const sky = rain ? { ...sky0, top: mix(sky0.top, C.slate2, 0.35), mid: mix(sky0.mid, C.slate3, 0.4), low: mix(sky0.low, C.slate3, 0.45), stars: 0, sun: sky0.sun * 0.2 } : sky0;
-    this.build(room.w, height, sky);
+    const gold = deep ? (1 - sky0.stars) * 0.34 : 0;
+    const sky = rain ? {
+      ...sky0,
+      top: mix(sky0.top, C.slate2, 0.35),
+      mid: mix(sky0.mid, C.slate3, 0.4),
+      low: mix(sky0.low, C.slate3, 0.45),
+      stars: 0,
+      sun: sky0.sun * 0.2,
+    } : gold > 0 ? {
+      ...sky0,
+      low: mix(sky0.low, "#f5cf94", gold),
+      haze: mix(sky0.haze, "#d8b17a", gold),
+    } : sky0;
+    this.build(room.w, height, sky, deep, rain);
     g.save();
     g.beginPath();
     for (const r of wins) g.rect(r.x, r.y, r.w, r.h);
@@ -255,6 +278,13 @@ export class Sky {
       g.fillRect(x + 1, y + 3, c.w - 2, 1);
     }
     g.globalAlpha = 1;
+    // A couple of distant birds give clear days a little life at rest.
+    if(!rain&&sky.sun>.25)for(const f of [.23,.71]){
+      const x=Math.floor(room.x+room.w*f-pan*.015),y=Math.floor(top+height*(f<.5?.22:.3));
+      g.fillStyle=mix(sky.top,C.ink2,.48);
+      g.fillRect(x-4,y,2,1);g.fillRect(x-2,y+1,2,1);g.fillRect(x,y+2,1,1);g.fillRect(x+1,y+1,2,1);g.fillRect(x+3,y,2,1);
+    }
+    if (deep) drawHorizon(g, room, top, height, sky, pan);
     // city, far to near
     for (const l of this.layers) {
       const off = Math.floor(-80 - pan * l.par);
@@ -264,13 +294,29 @@ export class Sky {
     // foreground to each window group's own sill instead of a shared height.
     const groups=new Map<string,typeof wins>();
     for(const win of wins){const key=win.y+':'+win.h,list=groups.get(key)??[];list.push(win);groups.set(key,list);}
-    const fountainWindow=wins.reduce((best,win)=>win.w>best.w?win:best);
     for(const group of groups.values()){
       g.save();g.beginPath();for(const win of group)g.rect(win.x,win.y,win.w,win.h);g.clip();
-      drawSeason(g,room,group[0]!.y,group[0]!.h,seasonAt(season),time,sky.dark,{wet:rain,ambience,fountainX:group.includes(fountainWindow)?fountainWindow.x+fountainWindow.w/2:null});g.restore();
+      const { y, h } = group[0]!;
+      if (deep) {
+        g.translate(-clamp(pan * 0.27, -45, 45), 0);
+        drawSeason(g, { x: room.x - 48, w: room.w + 96 }, y, h, seasonAt(season), time, sky.dark, { wet: rain, ambience });
+      } else drawSeason(g, room, y, h, seasonAt(season), time, sky.dark, { wet: rain, ambience });
+      g.restore();
     }
     if (rain&&time>0) this.rain(g, room, top, height, time);
     else this.flash = 0;
     g.restore();
+  }
+}
+
+function drawHorizon(g: CanvasRenderingContext2D, room: { x: number; w: number }, top: number, height: number, sky: SkyState, pan: number) {
+  for (const [layer, color] of [mix(sky.mid, sky.low, 0.47), mix(sky.haze, sky.mid, 0.33)].entries()) {
+    g.fillStyle = color;
+    const phase = pan * (layer ? 0.035 : 0.018);
+    for (let x = 0; x < room.w; x += 3) {
+      const sample = x + phase + layer * 71;
+      const y = Math.round(height * (0.57 + layer * 0.10) + Math.sin(sample / 44) * 3 + Math.cos(sample / 19) * 2);
+      g.fillRect(room.x + x, top + y, 3, height - y);
+    }
   }
 }

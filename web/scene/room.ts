@@ -13,7 +13,6 @@
  */
 import {drawWhiteboard,type WhiteboardSummary} from './whiteboard.ts';
 import {glassPartition,glassRail} from './partitions.ts';
-import {meetingRoom,withMeetingBay} from './meeting-room.ts';
 import type { AgentKind } from "../../src/shared/events.ts";
 import { HOST_BRAND } from "../../src/shared/events.ts";
 import { BRAND_ART, C, art, mix, rgba, type ArtKey, type BrandArt } from "./palette.ts";
@@ -21,6 +20,7 @@ import { FONT, MICRO, drawText, fit, measure } from "./font.ts";
 import { pixelLogo, type LogoKind } from "./logos.ts";
 import { MARK_STEP, RUG_TOP, WALL_H, PROP_W, type Block, type Rect } from "./layout.ts";
 import * as P from "./props.ts";
+import { furniture, standingFurniture } from "./depth-art.ts";
 import { bitmap, hash, rng, type Bitmap } from "./util.ts";
 
 export type { Rect };
@@ -33,7 +33,6 @@ export interface RoomPlan {
   windows: Rect[];
   elevator: { x: number; y: number; doorX: number };
   tv: Rect;
-  meeting: Rect;
   clock: { x: number; y: number };
   /** The neon "npx theagentoffice" sign on the back wall, when the wall has room for it. */
   sign: Rect | null;
@@ -47,13 +46,12 @@ export interface RoomPlan {
 }
 
 const WIN_TOP = 12;
-const WIN_BOTTOM = WALL_H - 22;
+const WIN_BOTTOM = WALL_H - 14;
 /** Ground colour of the ASCII variant: the converter treats it as blank. */
 export const ASCII_GROUND = "#0b0a13";
 
 export function plan(main: Rect, wing: Rect | null, room: Rect): RoomPlan {
   const x0 = main.x, x1 = main.x + main.w;
-  const meeting=meetingRoom(main);
   const elevator = { x: x0 + 12, y: WALL_H, doorX: x0 + 12 + P.ELEV_W / 2 };
   const rackX = x1 - 34;
   // A bigger screen when the wall is long enough: shouts on it have to read in a recording.
@@ -97,9 +95,8 @@ export function plan(main: Rect, wing: Rect | null, room: Rect): RoomPlan {
   } else if (wing) {
     uplink = { x: wing.x + 14, y: wing.y + 22 };
   }
-  windows.push(...cloudWindows(meeting));
   return {
-    room:withMeetingBay(room), main:withMeetingBay(main), meeting, wing, windows, elevator, tv, clock, sign,
+    room, main, wing, windows, elevator, tv, clock, sign,
     rack: { x: rackX, y: WALL_H + 10 },
     coffee: { x: rackX - 32, y: WALL_H + 9 },
     cooler: { x: elevator.x + P.ELEV_W + 4, y: WALL_H + 8 },
@@ -168,21 +165,21 @@ function serverFloor(g: CanvasRenderingContext2D, X0: number, Y0: number, W: num
 /* ---------------------------------------------------------- static layer */
 
 /** Static layer in buffer coordinates (world - origin). */
-export function build(p: RoomPlan, origin: { x: number; y: number }, size: { w: number; h: number }, ascii = false, theme='original',decor='standard'): Bitmap {
+export function build(p: RoomPlan, origin: { x: number; y: number }, size: { w: number; h: number }, ascii = false, theme='original',decor='standard', separateFixtures = false): Bitmap {
   const b = bitmap(size.w, size.h);
   const g = b.g;
   g.save();
   g.translate(-origin.x, -origin.y);
   if (ascii) buildAscii(g, p);
   else {
-    buildOffice(g, p,theme,decor);
+    buildOffice(g, p, theme, decor, separateFixtures);
     if (p.wing) buildWing(g, p);
   }
   g.restore();
   return b;
 }
 
-function buildOffice(g: CanvasRenderingContext2D, p: RoomPlan,theme='original',decor='standard') {
+function buildOffice(g: CanvasRenderingContext2D, p: RoomPlan,theme='original',decor='standard', separateFixtures = false) {
   const m = p.main;
   const X0 = m.x, X1 = m.x + m.w, Y1 = m.y + m.h;
   const rr = rng(4321);
@@ -226,7 +223,7 @@ function buildOffice(g: CanvasRenderingContext2D, p: RoomPlan,theme='original',d
 
   // ---- windows: punch holes, then frames
   for (const w of p.windows) {
-    if (w.x < p.meeting.x+p.meeting.w || w.x > X1) continue;
+    if (w.x < p.main.x || w.x + w.w > X1) continue;
     g.clearRect(w.x, w.y, w.w, w.h);
     glassSheen(g, w);
     const f = C.slate5, fd = C.slate3;
@@ -241,9 +238,16 @@ function buildOffice(g: CanvasRenderingContext2D, p: RoomPlan,theme='original',d
     r(g, w.x, w.y + Math.floor(w.h * 0.38), w.w, 1, f);
     g.fillStyle = rgba(C.ink, 0.12);
     g.fillRect(w.x - 3, w.y + w.h + 3, w.w + 6, 2);
+    if (separateFixtures) {
+      // A shaded interior reveal and a stone ledge extending past the trim.
+      r(g, w.x, w.y, 3, w.h, rgba(C.ink2, 0.55));
+      r(g, w.x + 2, w.y + 2, 1, w.h - 4, rgba(C.white, 0.22));
+      r(g, w.x + 3, w.y + w.h - 3, w.w - 3, 3, C.slate3);
+      r(g, w.x - 5, w.y + w.h, w.w + 10, 2, C.wall5);
+      r(g, w.x - 5, w.y + w.h + 2, w.w + 10, 2, C.wall2);
+    }
   }
 
-  drawCloudWindowWall(g,p.meeting,p.windows);
 
   // ---- TV frame (screen drawn live)
   const tv = p.tv;
@@ -272,14 +276,46 @@ function buildOffice(g: CanvasRenderingContext2D, p: RoomPlan,theme='original',d
   P.elevatorFrame(g, p.elevator.x, p.elevator.y);
   drawText(g, MICRO(), "LIFT", p.elevator.x + 2, p.elevator.y - P.ELEV_H - 17, C.wall2);
 
-  P.waterCooler(g, p.cooler.x, p.cooler.y);
-  P.coffeeMachine(g, p.coffee.x, p.coffee.y);
-  P.rack(g, p.rack.x, p.rack.y);
-  for (const pl of decor==='minimal'?[]:p.plants) P.plantTall(g, pl.x, pl.y, pl.seed);
-  g.fillStyle = rgba(C.ink, 0.22);
-  g.fillRect(p.cooler.x - 1, p.cooler.y, 12, 2);
-  g.fillRect(p.coffee.x - 1, p.coffee.y, 28, 2);
-  g.fillRect(p.rack.x - 1, p.rack.y, 22, 2);
+  if (!separateFixtures) for (const fixture of officeFixtures(p, decor)) fixture.draw(g);
+}
+
+export function officeFixtures(p: RoomPlan, decor: string) {
+  const stand = (
+    foot: { x: number; y: number }, width: number, height: number, depth: number, color: string,
+    paint: (g: CanvasRenderingContext2D, x: number, y: number) => void,
+    motion?: (g: CanvasRenderingContext2D, now: number, activity: number, steam: boolean) => void,
+  ) => ({
+    anchor: { x: foot.x + width / 2, y: foot.y },
+    shade: { w: width, d: depth },
+    draw(g: CanvasRenderingContext2D, angled = false) {
+      if (angled) standingFurniture(g, this.anchor, foot.x, foot.y, width, depth, height, color,
+        g => paint(g, foot.x, foot.y));
+      else {
+        paint(g, foot.x, foot.y);
+        r(g, foot.x - 1, foot.y, width + 2, 2, rgba(C.ink, 0.22));
+      }
+    },
+    motion(g: CanvasRenderingContext2D, now: number, activity: number, steam: boolean) {
+      if (!motion) return;
+      furniture(g, this.anchor).front(foot.x, foot.y, height, g => {
+        g.translate(-foot.x, height - foot.y);
+        motion(g, now, activity, steam);
+      });
+    },
+  });
+  return [
+    stand(p.cooler, 10, 16, 9, C.slate5, P.waterCooler),
+    stand(p.coffee, 26, 12, 12, C.wood4, P.coffeeMachine, (g, now, _activity, steam) => {
+      if (steam) P.coffeeSteam(g, p.coffee.x, p.coffee.y, now);
+    }),
+    stand(p.rack, 20, 52, 14, C.slate2, P.rack, (g, now, activity) => P.rackLeds(g, p.rack.x, p.rack.y, now, activity)),
+    ...(decor === 'minimal' ? [] : p.plants.map(plant => ({
+      anchor: { x: plant.x, y: plant.y },
+      shade: { w: 12, d: 9 },
+      draw: (g: CanvasRenderingContext2D) => P.plantTall(g, plant.x, plant.y, plant.seed),
+      motion: undefined,
+    }))),
+  ];
 }
 
 function glassSheen(g: CanvasRenderingContext2D, w: Rect) {
@@ -295,7 +331,7 @@ function glassSheen(g: CanvasRenderingContext2D, w: Rect) {
   }
 }
 
-/** Shared cloud-window geometry, including the meeting-room back wall. */
+/** Shared cloud-window geometry. */
 export function cloudWindows(wall:Rect):Rect[]{
  const x0=wall.x+6,x1=wall.x+wall.w-6,n=Math.max(1,Math.round((x1-x0)/44)),w=Math.floor((x1-x0-(n-1)*3)/n);
  return Array.from({length:n},(_,i)=>({x:x0+i*(w+3),y:8,w,h:WALL_H-14}));
@@ -426,22 +462,22 @@ export function podArt(b: Block): ArtKey {
   return b.zone === "cloud" && b.host && b.host.kind !== "local" ? (`host-${b.host.kind}` as ArtKey) : b.agent;
 }
 
-/** A pod's rug (or server platform) and hanging sign, cached until it changes. */
-export function podBitmap(b: Block, ascii: boolean): Bitmap {
-  const key = `${b.rev}|${b.w}x${b.h}|${ascii}|${b.offline}|${b.label}|${b.mix.join()}`;
+/** A pod's rug (or server platform) and its sign, cached until it changes. */
+export function podBitmap(b: Block, ascii: boolean, frontSign = false): Bitmap {
+  const key = `${b.rev}|${b.w}x${b.h}|${ascii}|${frontSign}|${b.offline}|${b.label}|${b.mix.join()}`;
   const have = podCache.get(b);
   if (have && have.key === key) return have.bm;
   const bm = bitmap(b.w + POD_BM_PAD * 2, b.h + POD_BM_PAD * 2);
   const g = bm.g;
   g.translate(POD_BM_PAD, POD_BM_PAD);
-  if (b.zone === "cloud") platform(g, b, ascii);
-  else rug(g, b, ascii);
-  if (!ascii) sign(g, b);
+  if (b.zone === "cloud") platform(g, b, ascii, frontSign);
+  else rug(g, b, ascii, frontSign);
+  if (!ascii) sign(g, b, frontSign);
   podCache.set(b, { key, bm });
   return bm;
 }
 
-function rug(g: CanvasRenderingContext2D, b: Block, ascii: boolean) {
+function rug(g: CanvasRenderingContext2D, b: Block, ascii: boolean, frontSign: boolean) {
   const A = BRAND_ART[b.agent] ?? BRAND_ART.claude;
   const [fill, border, pat] = A.rug;
   const x = 0, y = RUG_TOP, w = b.w, h = b.h - RUG_TOP - 1;
@@ -523,6 +559,7 @@ function rug(g: CanvasRenderingContext2D, b: Block, ascii: boolean) {
     default:
       frame(2, border);
   }
+  if (frontSign) return;
   // brand emblem woven into the rug, bottom-right
   const em = pixelLogo(b.agent as LogoKind, 11, b.agent === "commandcode" ? C.cc6 : mix(pat, A.light, 0.3));
   g.globalAlpha = 0.85;
@@ -531,7 +568,7 @@ function rug(g: CanvasRenderingContext2D, b: Block, ascii: boolean) {
 }
 
 /** A remote pod: a raised platform floating over the server floor, rimmed in the host colour. */
-function platform(g: CanvasRenderingContext2D, b: Block, ascii: boolean) {
+function platform(g: CanvasRenderingContext2D, b: Block, ascii: boolean, frontSign: boolean) {
   const kind = b.host?.kind && b.host.kind !== "local" ? b.host.kind : "ssh";
   const col = HOST_BRAND[kind].color;
   const x = 0, y = RUG_TOP - 2, w = b.w, h = b.h - RUG_TOP;
@@ -561,6 +598,7 @@ function platform(g: CanvasRenderingContext2D, b: Block, ascii: boolean) {
     r(g, cx, cy, 3 * sx || 1, 1, rim);
     r(g, sx > 0 ? cx : cx, sy > 0 ? cy : cy - 2, 1, 3, rim);
   }
+  if (frontSign) return;
   // the host mark etched into the deck
   const em = pixelLogo(kind as LogoKind, 11, mix(rim, C.sv1, 0.45));
   g.drawImage(em.c, w - 17, b.h - 17);
@@ -569,7 +607,7 @@ function platform(g: CanvasRenderingContext2D, b: Block, ascii: boolean) {
 /** The platform's name as a cloud pod's sign spells it, in small caps before the sandbox name. */
 export const PLATFORM_TAG: Record<string, string> = { "docker-sandbox": "DOCKER", ssh: "SSH", daytona: "DAYTONA", boat: "BOAT", railway: "RAILWAY", vercel: "VERCEL" };
 
-function sign(g: CanvasRenderingContext2D, b: Block) {
+function sign(g: CanvasRenderingContext2D, b: Block, frontSign: boolean) {
   const f = FONT(), m = MICRO();
   const remote = b.zone === "cloud";
   const kind = remote && b.host?.kind && b.host.kind !== "local" ? b.host.kind : null;
@@ -584,12 +622,12 @@ function sign(g: CanvasRenderingContext2D, b: Block) {
   const label = fit(f, b.label, maxText);
   const tw = measure(f, label) + tagW;
   const w = tw + 21 + (b.offline ? 44 : 0);
-  const x = 2, y = 2;
+  const x = 2, y = frontSign ? b.h - 14 : 2;
   const plate = remote ? C.sv0 : A.plate;
   const edge = remote ? (kind ? HOST_BRAND[kind].color : C.slate4) : A.ink;
-  if (!remote) { r(g, x + 4, y - 5, 1, 5, C.slate2); r(g, x + w - 5, y - 5, 1, 5, C.slate2); }
+  if (!remote && !frontSign) { r(g, x + 4, y - 5, 1, 5, C.slate2); r(g, x + w - 5, y - 5, 1, 5, C.slate2); }
   g.fillStyle = rgba(C.ink, 0.25);
-  g.fillRect(x + 2, y + 13, w, 3);
+  g.fillRect(x + 2, y + 13, w, frontSign ? 1 : 3);
   r(g, x + 1, y, w - 2, 13, plate); r(g, x, y + 1, w, 11, plate);
   r(g, x + 1, y + 12, w - 2, 1, b.offline ? C.slate2 : edge);
   r(g, x + 1, y, w - 2, 1, mix(plate, C.slate3, 0.4));
@@ -675,11 +713,11 @@ function logoMark(agent: AgentKind, px: number): Bitmap {
   return pixelLogo(agent as LogoKind, px, (BRAND_ART[agent] ?? BRAND_ART.claude).ink);
 }
 
-export function drawLive(g: CanvasRenderingContext2D, p: RoomPlan, t: number, now: Date, board: Board, activity: number, ascii = false, planSummary:WhiteboardSummary|null=null) {
+export function drawLive(g: CanvasRenderingContext2D, p: RoomPlan, t: number, now: Date, board: Board, activity: number, ascii = false, planSummary:WhiteboardSummary|null=null, separateFixtures = false) {
   P.clockHands(g, p.clock.x, p.clock.y, now);
   if (p.sign) neonSign(g, p.sign, t, ascii);
   if (ascii) return; // the label pass writes the TV as real text
-  P.rackLeds(g, p.rack.x, p.rack.y, t, activity);
+  if (!separateFixtures) P.rackLeds(g, p.rack.x, p.rack.y, t, activity);
   tvScreen(g, p.tv, t, board, planSummary);
 }
 
@@ -765,7 +803,7 @@ export function tvScreen(g: CanvasRenderingContext2D, tv: Rect, t: number, b: Bo
     // per-brand mini counts for whoever is in, then the activity sparkline
     const ks = (Object.keys(b.byAgent) as AgentKind[]).filter((k) => b.byAgent[k] > 0).sort((a, c) => b.byAgent[c] - b.byAgent[a]).slice(0, 3);
     let x = tv.x + 3;
-    for (const k of ks.length ? ks : (["claude", "commandcode", "codex"] as AgentKind[])) {
+    for (const k of ks.length ? ks : (["omp", "claude", "commandcode", "codex"] as AgentKind[])) {
       const lg = pixelLogo(k as LogoKind, 5, (BRAND_ART[k] ?? BRAND_ART.claude).ink);
       g.drawImage(lg.c, x, by);
       const n = String(b.byAgent[k] ?? 0);
