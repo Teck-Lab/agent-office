@@ -69,6 +69,10 @@ export interface ServerOptions {
   state: OfficeState;
   /** Explicit producer credentials and server-owned sandbox identities. */
   externalConfig?: string;
+  /** Explicit container entrypoint: no control plane, allowed on a private container interface. */
+  observerOnly?: boolean;
+  /** Public names accepted when a trusted reverse proxy forwards viewer requests. */
+  publicHosts?: string[];
   host?: string;
   port?: number;
   /** Ports to try after `port` when it is taken. Default 20. */
@@ -98,18 +102,34 @@ export interface OfficeServer {
 export async function startServer(opts: ServerOptions): Promise<OfficeServer> {
   const state = opts.state;
   const host = opts.host ?? DEFAULT_HOST;
-  if (opts.externalConfig && !isLoopback(host)) throw Error("External ingestion requires a loopback listener");
-  const external = opts.externalConfig ? createExternalIngest(opts.externalConfig, state) : undefined;
+  if (opts.externalConfig && !isLoopback(host) && !opts.observerOnly) throw Error("External ingestion requires a loopback listener");
+  if (opts.observerOnly && opts.control?.enabled) throw Error("Observer-only mode cannot enable controls");
+  const external = opts.externalConfig ? createExternalIngest(opts.externalConfig, state, {
+    onApprovals: notices => {
+      if (!clients.size) return;
+      const frame = `event: approvals\ndata: ${JSON.stringify(notices)}\n\n`;
+      for (const res of clients) send(res, frame);
+    },
+    onChecks: checks => {
+      const frame = `event: ci\ndata: ${JSON.stringify(checks)}\n\n`;
+      for (const res of clients) send(res, frame);
+    },
+  }) : undefined;
   const webRoot = resolve(opts.webRoot ?? defaultWebRoot());
   const assetsRoot = resolve(webRoot, "assets");
   const clients = new Set<ServerResponse>();
   /** /events clients whose request carried a valid unlock cookie and page token: they get control frames (re-checked per frame, so a rotation cuts them off). */
   const unlocked = new Map<ServerResponse, IncomingMessage>();
   const allowed = allowedHosts(host);
+  if (opts.observerOnly) for (const name of opts.publicHosts ?? []) {
+    if (!/^[A-Za-z0-9][A-Za-z0-9.-]{0,252}$/.test(name)) throw Error("Invalid public host");
+    allowed.add(name.toLowerCase());
+  }
   const control = opts.control;
   const controlState = (req: IncomingMessage): NonNullable<Snapshot["control"]> =>
     !control?.enabled ? "off" : control.unlocked(req) ? "enabled" : "locked";
-  const snapshotFor = (req: IncomingMessage): Snapshot => ({ ...state.snapshot(), control: controlState(req) });
+  const snapshotFor = (req: IncomingMessage): Snapshot => ({ ...state.snapshot(), control: controlState(req),
+    ...(external ? {approvalNotices:external.approvalNotices(), ciChecks:external.ciChecks()} : {}) });
 
   const send = (res: ServerResponse, frame: string) => {
     if (res.writableLength > MAX_BACKLOG) {

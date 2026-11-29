@@ -296,6 +296,7 @@ export class Layout {
   private seats = new Map<string, Seat>();
   private nextPos = 0;
   private dirty = true;
+  private angled = false;
   private planKey = "";
   private settleRoom: Rect | null = null;
 
@@ -303,6 +304,12 @@ export class Layout {
   setAspect(aspect: number, tall: boolean) {
     if (tall !== this.tall) { this.tall = tall; this.dirty = true; }
     if (Math.abs(Math.log(aspect / this.aspect)) > 0.18) { this.aspect = aspect; this.dirty = true; }
+  }
+
+  setAngled(angled: boolean) {
+    if (angled === this.angled) return;
+    this.angled = angled;
+    this.dirty = true;
   }
 
   seatOf(id: string): Seat | undefined {
@@ -440,22 +447,13 @@ export class Layout {
     }
   }
 
-  /** An empty, dimmed pod for a remote that dropped while nobody worked there. */
-  ghostHost(host: Host, agent: AgentKind) {
-    const key = "host:" + host.id;
-    if ([...this.blocks.values()].some(b=>b.host?.id===host.id)) return;
-    const b = this.newBlock(key, "cloud", agent, host.name, host, cloudLabel(host));
-    b.offline = true;
-    b.stations.push({ main: null, interns: [], seats: 0, ox: 0, x: NaN, oy: 0, y: NaN, emptyAt: Infinity, benchAt: 0 });
-  }
-
   /* ------------------------------------------------------------ update */
 
   /** Trim lingering empties, reflow if needed, glide pods. */
   update(dt: number, now: number) {
     for (const b of this.blocks.values()) {
       const used = (st: Station) => !!st.main || st.interns.some(Boolean) || [...this.seats.values()].some((v) => v.st === st);
-      const keep = b.stations.filter((st) => used(st) || now - st.emptyAt < DESK_LINGER || (b.offline && b.zone === "cloud"));
+      const keep = b.stations.filter((st) => used(st) || now - st.emptyAt < DESK_LINGER);
       if (keep.length !== b.stations.length) { b.stations = keep; this.dirty = true; }
       for (const st of b.stations) {
         let last = 0;
@@ -511,6 +509,8 @@ export class Layout {
     const cloud = live.filter((b) => b.zone === "cloud");
     const tall = this.tall;
     const minW = tall ? ROOM_MIN_W_TALL : ROOM_MIN_W;
+    const extraWidth = this.angled ? (tall ? 44 : 76) : 0;
+    const extraDepth = this.angled ? (tall ? 32 : 50) : 0;
 
     type Plan = Packing & { W: number; H: number; wing: Wing | null; score: number; key: string; shapes: Map<Block, Shape> };
     const plans: Plan[] = [];
@@ -522,8 +522,8 @@ export class Layout {
       // portrait stacks the wing below at the office's width: one option, packed there
       const wingOpts: (Packing | null)[] = !cloud.length ? [null] : tall ? [shelf(cloud, shapes, Infinity)] : variants(cloud, shapes);
       for (const p of variants(local, shapes)) {
-        const W = Math.max(minW, p.w + SIDE_MARGIN * 2);
-        const mainH = FLOOR_TOP + floorH(p) + BOTTOM_MARGIN;
+        const W = Math.max(minW, p.w + SIDE_MARGIN * 2) + extraWidth;
+        const mainH = FLOOR_TOP + floorH(p) + BOTTOM_MARGIN + extraDepth;
         for (const wp of wingOpts) {
           let wing: Wing | null = null;
           let TW = W, H = mainH, balance = 0;
@@ -553,19 +553,20 @@ export class Layout {
 
     // place the office rows, left-aligned, with decor where a row ends early
     const mainW = best.W;
+    const decorRight = mainW - (this.angled ? 14 : SIDE_MARGIN);
     const decor: Decor[] = [];
     let y = FLOOR_TOP;
     best.rows.forEach((row, ri) => {
       let x = SIDE_MARGIN;
       for (const b of row) { this.place(b, x, y); x += b.w + POD_GAP; }
-      this.fillDecor(decor, x, mainW - SIDE_MARGIN, y, ri);
+      this.fillDecor(decor, x, decorRight, y, ri);
       y += best.rowH[ri] + ROW_GAP;
     });
     const mainH = this.tall && best.wing ? best.H - best.wing.H : best.H;
     // a short office next to a tall wing: lounge rows below
     for (let ri = best.rows.length; ri < 40; ri++, y += POD_H + ROW_GAP) {
       if (y + POD_H > mainH - BOTTOM_MARGIN) break;
-      this.fillDecor(decor, SIDE_MARGIN, mainW - SIDE_MARGIN, y, ri);
+      this.fillDecor(decor, SIDE_MARGIN, decorRight, y, ri);
     }
     this.decor = decor;
     this.main = { x: 0, y: 0, w: mainW, h: mainH };
@@ -624,6 +625,8 @@ export class Layout {
 
   private fillDecor(out: Decor[], x0: number, x1: number, y: number, row: number) {
     const order: [DecorKind, number][] = [["lounge", 96], ["pingpong", 78], ["arcade", 50], ["books", 40], ["beanbags", 40], ["plants", 22]];
+    const first = out.length;
+    if (this.angled) x0 = Math.max(x0, x1 - 170);
     let x = x0 + 10;
     let i = row * 3;
     let guard = 0;
@@ -638,6 +641,11 @@ export class Layout {
       out.push({ kind: pick[0], x, y, w: pick[1], seed: hash(`${row}:${x}`) });
       x += pick[1] + 14;
       i++;
+    }
+    if (this.angled && out.length > first) {
+      const last = out[out.length - 1]!;
+      const shift = x1 - last.x - last.w;
+      for (let j = first; j < out.length; j++) out[j]!.x += shift;
     }
   }
 

@@ -4,6 +4,7 @@
  * ingest; nothing here adds transcript content.
  */
 import type { EventKind, OfficeEvent, ToolCategory } from "../../src/shared/events.ts";
+import { PLAN_REVIEW_LABELS } from "../../src/shared/events.ts";
 import { glyphFor, type Glyph } from "./icons.ts";
 
 export type Tone = "plain" | "fail" | "pass" | "wait" | "intern" | "error" | "muted" | "shout";
@@ -17,10 +18,12 @@ export interface Line {
 }
 
 /** The feed / timeline label for an event, or null for events too chatty to list. */
-export function describe(e: Pick<OfficeEvent, "kind" | "summary" | "tool" | "category" | "isError" | "role">): Line | null {
+export function describe(e: Pick<OfficeEvent, "kind" | "summary" | "tool" | "category" | "isError" | "role" | "planReview">): Line | null {
   const s = e.summary?.trim();
   const glyph = glyphFor(e.kind, e.category, e.isError);
   switch (e.kind) {
+    case "plan":
+      return e.planReview && e.planReview !== "none" ? { text: PLAN_REVIEW_LABELS[e.planReview], glyph: "todo", tone: e.planReview === "approved" ? "pass" : e.planReview === "awaiting" ? "wait" : e.planReview === "revision_requested" ? "fail" : "plain", tag: "plan" } : null;
     case "tool_start":
       return { text: s || e.tool || "used a tool", glyph, tone: "plain" };
     case "tool_end":

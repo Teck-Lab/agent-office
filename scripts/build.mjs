@@ -27,6 +27,29 @@ await build({
 });
 chmodSync("dist/cli.js", 0o755);
 
+await build({
+  entryPoints: ["src/observer-cli.ts"],
+  outfile: "dist/observer-cli.js",
+  bundle: true,
+  platform: "node",
+  format: "esm",
+  target: "node18",
+  logLevel: "warning",
+});
+
+// The OMP observer is deployable alongside a Multica runtime without Orca.
+cpSync("integrations/omp", "dist/omp", { recursive: true });
+cpSync("integrations/multica", "dist/multica", { recursive: true });
+await build({
+  entryPoints: ["src/mcp/server.ts"],
+  outfile: "dist/omp/lib/office-mcp-server.mjs",
+  bundle: true,
+  platform: "node",
+  format: "esm",
+  target: "node18",
+  logLevel: "warning",
+});
+
 // The session terminals' headless screens run in a worker thread next to the CLI (src/control/term-worker.ts, dist/term-worker.mjs).
 await build({
   entryPoints: ["src/control/term-worker.ts"],

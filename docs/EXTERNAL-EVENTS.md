@@ -1,4 +1,6 @@
-# External observer integration (Teck fork)
+# Legacy external observer integration (Teck fork)
+
+This document records the earlier Orca integration. The active Multica/OMP observer setup is in [MULTICA-LOCAL.md](MULTICA-LOCAL.md). Its meeting room and `office_meeting` action have been removed; old meeting events are accepted and ignored so producer queues can drain.
 
 This is the Teck-Lab fork. OMP and Docker Sandboxes are observer integrations; Orca owns agent execution and sandbox lifecycle. Upstream attribution and licensing are retained.
 

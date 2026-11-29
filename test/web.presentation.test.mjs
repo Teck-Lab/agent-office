@@ -6,13 +6,46 @@ import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {fileURLToPath,pathToFileURL} from 'node:url';
 const dir=mkdtempSync(join(tmpdir(),'office-view-')),file=join(dir,'test.mjs');after(()=>rmSync(dir,{recursive:true,force:true}));
-await build({stdin:{contents:'export * from "./web/scene/park-life.ts";export * from "./web/scene/office-details.ts";export * from "./web/ui/state.ts";export * from "./web/scene/presentation.ts";export * from "./web/scene/sky.ts";export * from "./web/scene/workers.ts";export * from "./web/scene/meeting-room.ts";export * from "./web/ui/appearance.ts";',resolveDir:fileURLToPath(new URL('..',import.meta.url)),loader:'ts'},bundle:true,platform:'node',format:'esm',outfile:file,logLevel:'error',loader:{'.svg':'text'}});
-const {parkTraffic,drawPassers,drawWetPath,drawFountain,Sky,drawPersonalDesk,Handoffs,seasonAt,drawSeason,deskIdentity,OfficeModel,Crew,DEFAULT_VIEW,cleanView,viewHour,skyAt,visualState,meetingRoom,meetingSeats,meetingTable,createAppearance}=await import(pathToFileURL(file));
+await build({stdin:{contents:'export * from "./web/scene/park-life.ts";export * from "./web/scene/office-details.ts";export * from "./web/ui/state.ts";export * from "./web/scene/presentation.ts";export * from "./web/scene/sky.ts";export * from "./web/scene/workers.ts";export * from "./web/scene/meeting-room.ts";export * from "./web/ui/appearance.ts";export * from "./web/ui/person-name.ts";',resolveDir:fileURLToPath(new URL('..',import.meta.url)),loader:'ts'},bundle:true,platform:'node',format:'esm',outfile:file,logLevel:'error',loader:{'.svg':'text'}});
+const {parkTraffic,drawPassers,drawWetPath,Sky,drawPersonalDesk,Handoffs,seasonAt,drawSeason,deskIdentity,OfficeModel,Crew,DEFAULT_VIEW,cleanView,viewHour,skyAt,visualState,meetingRoom,meetingSeats,meetingTable,createAppearance,personName}=await import(pathToFileURL(file));
 const host={kind:'docker-sandbox',id:'sandbox',name:'Sandbox'},ts=new Date().toISOString();
 const coord=(role,runId='run_1')=>({role,runId,...(role==='coordinator'?{}:{taskId:'task_1',dispatchId:'ctx_1'})});
 const worker=(id,extra={})=>({workerId:id,agent:'omp',project:'Repo',host,placement:'cloud',status:'idle',lastTs:ts,toolCalls:0,tokens:0,filesTouched:0,...extra});
 const plan=(status='active',taskStatus='in_progress')=>({goal:{id:'goal1',objective:'Implement feature',status},phases:[{name:'Implement',tasks:[{content:'Add endpoint',status:taskStatus}]}]});
 const load=(workers)=>{let now=10000;const crew=new Crew(()=>now);crew.load({version:1,startedAt:ts,demo:false,workers,recent:[]});crew.update(16);return {crew,tick:(count=1)=>{for(let i=0;i<count;i++){now+=16;crew.update(16);}},now:()=>now};};
+test('parallel Multica runs and helpers keep distinct human identities and seats',()=>{
+ const people=Array.from({length:50},(_,i)=>`external:sandbox-a:task-${i}`);
+ const names=people.map(personName);
+ assert.equal(new Set(names).size,people.length);
+ assert.equal(personName(people[0]),names[0]);
+ const runs=people.map((id,i)=>worker(id,{project:`Project ${Math.floor(i/6)+1}`,placement:'office',orchestration:{provider:'multica',role:'solo',taskId:`task-${i}`}}));
+ const child=worker('external:sandbox-a:helper-0',{parentId:people[0],project:'Alpha',placement:'office',orchestration:runs[0].orchestration});
+ const {crew}=load([...runs,child]);
+ assert.equal(crew.workers.size,51);
+ assert.equal(new Set(runs.map(w=>crew.workers.get(w.workerId).seat)).size,50);
+ assert.equal(crew.workers.get(child.workerId).seat.block,crew.workers.get(people[0]).seat.block);
+ assert.notEqual(personName(child.workerId),personName(people[0]));
+});
+test('plan review and Multica stages appear without confusing helper work or live activity',()=>{
+ const base={id:'main',act:'idle',project:'Repo',summary:'',needsHuman:false,leaving:false};
+ const coord=status=>({provider:'multica',role:'solo',taskId:'task-1',workflowStatus:status});
+ assert.equal(visualState({...base,orchestration:coord('plan')},[]).label,'Planning');
+ assert.equal(visualState({...base,orchestration:coord('plan_review')},[]).label,'Plan review');
+ assert.equal(visualState({...base,orchestration:coord('plan_approval')},[]).label,'Plan approval');
+ assert.equal(visualState({...base,orchestration:coord('plan_rejected')},[]).label,'Plan rejected');
+ assert.equal(visualState({...base,orchestration:coord('in_progress')},[]).label,'In progress');
+ assert.equal(visualState({...base,orchestration:coord('in_review')},[]).label,'In review');
+ assert.equal(visualState({...base,planReview:'auto_approved'},[]).label,'OMP plan auto-approved');
+ assert.equal(visualState({...base,parentId:'parent',act:'thinking',orchestration:coord('plan_approval')},[]).label,'Thinking');
+ assert.equal(visualState({...base,act:'thinking',orchestration:coord('plan_approval')},[]).label,'Thinking');
+ assert.equal(visualState({...base,planReview:'awaiting',orchestration:coord('plan')},[]).label,'Plan awaiting approval');
+ assert.equal(visualState({...base,act:'thinking',planReview:'approved',orchestration:coord('in_progress')},[]).label,'Thinking');
+ const nativePlan={goal:{id:'goal',objective:'Work',status:'active'},phases:[]};
+ const {crew}=load([worker('main',{plan:nativePlan,orchestration:coord('in_progress')})]);
+ crew.apply({kind:'plan',workerId:'main',agent:'omp',project:'Repo',ts,planReview:'revision_requested'});
+ assert.equal(crew.workers.get('main').plan,nativePlan);
+ assert.equal(crew.workers.get('main').planReview,'revision_requested');
+});
 test('activity uses reported execution first, and idle plan states never imply success',()=>{
  const w={id:'main',act:'idle',project:'Repo',host,summary:'',needsHuman:false,leaving:false,orchestration:coord('coordinator'),plan:plan('active','blocked')};
  assert.equal(visualState(w,[]).kind,'blocked');
@@ -71,9 +104,9 @@ class Element {
 test('appearance settings work without network, persist in this browser, and reset independently of agent state',()=>{
  const old={document:globalThis.document,localStorage:globalThis.localStorage,matchMedia:globalThis.matchMedia,fetch:globalThis.fetch};let saved=null,latest;
  globalThis.document={createElement:t=>new Element(t)};globalThis.localStorage={getItem:()=>saved,setItem:(_,v)=>saved=v};globalThis.matchMedia=()=>({matches:false});globalThis.fetch=()=>{throw Error('Appearance must not contact control APIs');};
- try{const ui=createAppearance(p=>latest=p);ui.tab.fire('click');assert.equal(ui.el.open,true);
+ try{const trigger=new Element('button'),ui=createAppearance(p=>latest=p);ui.show(trigger);assert.equal(ui.el.open,true);
  const form=ui.el.children[2],theme=form.children.map(row=>row.children[1]).find(input=>input.attrs['aria-label']==='Room colours');theme.value='forest';theme.fire('change');assert.equal(latest.theme,'forest');assert.equal(JSON.parse(saved).theme,'forest');
- const other=createAppearance(p=>latest=p);assert.equal(latest.theme,'forest');other.tab.fire('click');const buttons=other.el.children.at(-1);buttons.children[0].fire('click');assert.equal(latest.theme,'original');buttons.children[1].fire('click');assert.equal(other.el.open,false);
+ const other=createAppearance(p=>latest=p);assert.equal(latest.theme,'forest');other.show(trigger);const buttons=other.el.children.at(-1);buttons.children[0].fire('click');assert.equal(latest.theme,'original');buttons.children[1].fire('click');assert.equal(other.el.open,false);
  }finally{Object.assign(globalThis,old);}
 });
 
@@ -156,6 +189,19 @@ test('host notices never create agents or inflate counters and expiry preserves 
  const online={...event,seq:3,hostStatus:{host,online:true,status:'online'}};model.apply(online);crew.apply(online);assert.equal(model.offline.size,0);assert.equal(crew.offline.size,0);
 });
 
+test('offline notices do not draw empty Cloud pods',()=>{
+ let now=10000;const crew=new Crew(()=>now);
+ crew.load({version:1,startedAt:ts,demo:false,workers:[],recent:[]});
+ const offline={seq:1,kind:'host_status',workerId:'host:sandbox',agent:'omp',project:'Repo',host,ts,hostStatus:{host,online:false,status:'offline'}};
+ crew.apply(offline);
+ assert.equal([...crew.layout.blocks.values()].filter(b=>b.zone==='cloud').length,0);
+ crew.load({version:1,startedAt:ts,demo:false,workers:[worker('main')],recent:[]});
+ crew.apply({seq:2,kind:'session_end',workerId:'main',agent:'omp',project:'Repo',host,ts});
+ crew.apply(offline);
+ for(let i=0;i<200;i++){now+=100;crew.update(100);}
+ assert.equal([...crew.layout.blocks.values()].filter(b=>b.zone==='cloud').length,0);
+});
+
 
 test('desk details fit the desk width and stay clear of the keyboard',()=>{
  const previous=globalThis.document,rects=[],noop=()=>{};
@@ -166,13 +212,15 @@ test('desk details fit the desk width and stay clear of the keyboard',()=>{
  }finally{globalThis.document=previous;}
 });
 test('seasonal scenery is painted under the actual window clip, not across the office',()=>{
- const previous=globalThis.document,noop=()=>{},atlas={fillRect:noop,drawImage:noop};
+ const previous=globalThis.document,noop=()=>{},atlas={fillRect:noop,drawImage:noop,beginPath:noop,moveTo:noop,lineTo:noop,closePath:noop,fill:noop};
  globalThis.document={createElement:()=>({width:1,height:1,getContext:()=>atlas})};
- let clipped=false,seasonPixels=0;const states=[],windows=[];
+ let clipped=false,seasonPixels=0;const states=[],windows=[],parallax=[];
  const g={save(){states.push(clipped)},restore(){clipped=states.pop()},beginPath:noop,rect(...r){windows.push(r)},clip(){clipped=true},arc:noop,fill:noop,drawImage:noop,
- fillRect(){if(this.fillStyle==='#edb9ca'){seasonPixels++;assert.equal(clipped,true);}}};
- try{new Sky(7).draw(g,[{x:12,y:12,w:45,h:60},{x:80,y:12,w:45,h:60}],{x:0,w:150},12,60,skyAt(12),0,0,false,'spring');
+ translate(x){assert.equal(clipped,true);parallax.push(x);},fillRect(){if(this.fillStyle==='#edb9ca'){seasonPixels++;assert.equal(clipped,true);}}};
+ try{for(const deep of [false,true]){
+ seasonPixels=0;windows.length=0;new Sky(7).draw(g,[{x:12,y:12,w:45,h:60},{x:80,y:12,w:45,h:60}],{x:0,w:150},12,60,skyAt(12),0,24,false,'spring',true,deep);
  assert.ok(seasonPixels>0);assert.deepEqual(windows.slice(0,2),[[12,12,45,60],[80,12,45,60]]);assert.equal(clipped,false);
+ }assert.ok(parallax.some(x=>x<0),'near scenery shifts inside its window frame');
  }finally{globalThis.document=previous;}
 });
 
@@ -220,12 +268,7 @@ test('wet reflections only appear for wet weather and remain still without motio
  const still=recordedPark(g=>drawWetPath(g,room,88,0,1,true)),moving=recordedPark(g=>drawWetPath(g,room,88,1000,1,true));assert.ok(still.length>0&&moving.length>still.length);
  assert.ok(moving.every(p=>p.y>=80&&p.y+p.h<=85),'reflections stay inside the path');
  assert.deepEqual(still,recordedPark(g=>drawWetPath(g,room,88,0,1,true)));
- const hiddenLamp=recordedPark(g=>drawWetPath(g,room,88,0,1,true,54));assert.equal(hiddenLamp.filter(p=>p.color==='#f7d896'&&p.x<70).length,0,'no reflection from a lamp removed for the fountain');
-});
-test('fountain water animates without changing its footprint; winter is frozen',()=>{
- const a=recordedPark(g=>drawFountain(g,100,88,0,.5,false)),b=recordedPark(g=>drawFountain(g,100,88,480,.5,false));assert.notDeepEqual(a,b);
- assert.ok([...a,...b].every(p=>p.x>=90&&p.x+p.w<=110&&p.y>=65&&p.y+p.h<=81));
- const ice=recordedPark(g=>drawFountain(g,100,88,0,.5,true));assert.deepEqual(ice,recordedPark(g=>drawFountain(g,100,88,480,.5,true)));assert.ok(ice.every(p=>p.y>=74),'winter has no flowing jet');
+ assert.ok(still.some(p=>p.color==='#f7d896'),'lamp reflections remain on the wet path');
 });
 test('reduced-motion rain keeps wet scenery but produces no rain animation or lightning',()=>{
  const previous=globalThis.document,noop=()=>{},atlas={fillRect:noop,drawImage:noop};globalThis.document={createElement:()=>({width:1,height:1,getContext:()=>atlas})};
@@ -233,4 +276,17 @@ test('reduced-motion rain keeps wet scenery but produces no rain animation or li
  const g={save:noop,restore:noop,beginPath:noop,rect:noop,clip:noop,arc:noop,fill:noop,drawImage:noop,fillRect:noop};
  sky.draw(g,[{x:0,y:8,w:100,h:80}],{x:0,w:100},12,60,skyAt(23),0,0,true,'autumn',false);assert.equal(sky.flash,0);
  }finally{globalThis.document=previous;}
+});
+
+
+test('Orca supervision clears the needs-you pose and keeps its explanation in the live view',()=>{
+ const {crew,tick}=load([worker('boss',{placement:'office',orchestration:coord('coordinator'),status:'waiting'})]);
+ const model=new OfficeModel();model.load({version:1,startedAt:ts,demo:false,workers:[worker('boss',{status:'waiting'})],recent:[]});
+ const e={seq:1,kind:'idle',workerId:'boss',agent:'omp',project:'Repo',ts,summary:'Awaiting 1 Orca worker'};
+ crew.apply(e);model.apply(e);tick(100);
+ assert.equal(crew.workers.get('boss').needsHuman,false);
+ assert.equal(crew.workers.get('boss').act,'idle');
+ assert.equal(crew.workers.get('boss').summary,e.summary);
+ assert.equal(model.workers.get('boss').summary,e.summary);
+ assert.equal(visualState(crew.workers.get('boss'),crew.workers.values()).label,e.summary);
 });

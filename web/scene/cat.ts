@@ -85,6 +85,7 @@ export class Cat {
     const x = Math.round(this.x) - (SPRITE_W >> 1), y = Math.round(this.y) - SPRITE_FOOT - hopY;
     out.push({
       y: this.y,
+      anchor: { x: this.x, y: this.y },
       fn: (g) => {
         g.fillStyle = "rgba(14,13,22,0.3)";
         g.fillRect(Math.round(this.x) - 5, Math.round(this.y) + 1, 10, 1);

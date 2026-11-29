@@ -23,6 +23,7 @@ import type { Camera } from "./camera.ts";
 import { brandInk, type Act, type Crew, type Worker } from "./workers.ts";
 import { podInk, asciiOnly, SIGN_LOGO, SHOUT_MS, PLATFORM_TAG } from "./room.ts";
 import { MARK_STEP, tagW, type Block } from "./layout.ts";
+import { personName, waitingAgentName } from "../ui/person-name.ts";
 import { bitmap, clamp, internSummary, type Bitmap } from "./util.ts";
 
 const ACT_COL: Record<Act, string> = {
@@ -103,6 +104,7 @@ export interface LabelOpts {
   dpr: number;
   now: number;
   ascii: boolean;
+  project?: (x: number, y: number) => [number, number];
   plan?:import("./whiteboard.ts").WhiteboardSummary|null;
   /** the wall TV, written as real text in ASCII mode */
   tv?: { x: number; y: number; w: number; h: number };
@@ -112,6 +114,7 @@ export function drawLabels(g: CanvasRenderingContext2D, crew: Crew, cam: Camera,
   const { dpr, now } = o;
   asciiLook = o.ascii;
   const z = cam.z;
+  const toScreen = o.project ?? ((x: number, y: number) => cam.toScreen(x, y));
   // on a phone, never under ~1.33 CSS px a font pixel: chips have to read at arm's length
   const base = clamp(Math.round(Math.min(1.5 * dpr, Math.max(1.1 * dpr, z * 0.75)) + (z > 7 * dpr ? dpr * 0.5 : 0)), 1, 6);
   const fs = clamp(Math.max(cam.vw / dpr < 640 ? Math.round(dpr * 1.34) : 1, base), 1, 6);
@@ -127,6 +130,7 @@ export function drawLabels(g: CanvasRenderingContext2D, crew: Crew, cam: Camera,
   /* ---- pod signs: the real vector mark over the pixel one (and in ASCII
    * mode, where the sign is not in the sampled picture, the whole sign) */
   for (const b of crew.layout.blocks.values()) {
+    if (o.project) break; // Isometric pod signs are painted with their rugs.
     if (b.alpha < 0.3) continue;
     const remote = b.zone === "cloud";
     const kind = (remote && b.host && b.host.kind !== "local" ? b.host.kind : b.agent) as LogoKind;
@@ -179,6 +183,7 @@ export function drawLabels(g: CanvasRenderingContext2D, crew: Crew, cam: Camera,
   const ws = [...crew.workers.values()].filter((w) => !w.gone && w.alpha > 0.4 && !w.tp);
   const crowds = new Map<Block, Worker[]>();
   for (const w of ws) {
+    if (o.project) break;
     if (!w.intern || w.leaving) continue;
     const list = crowds.get(w.seat.block);
     if (list) list.push(w);
@@ -186,8 +191,17 @@ export function drawLabels(g: CanvasRenderingContext2D, crew: Crew, cam: Camera,
   }
   for (const [b, list] of crowds) if (list.length <= CROWD) crowds.delete(b);
   const folded = (w: Worker) => w.intern && crowds.has(w.seat.block);
-  /** A chip under the chairs stays on its pod's rug: never below it, never past its ends when it fits. */
-  const onRug = (b: Block, c: Box): Box => {
+  /** Place status chips near the rug, clearing the angled floor sign at the front edge. */
+  const atRug = (b: Block, c: Box, workerY?: number): Box => {
+    if (o.project) {
+      if (workerY === undefined || workerY < b.y + b.h - 24 || workerY > b.y + b.h) return c;
+      const front = Math.round(b.y) + b.h;
+      const [x0, y0] = toScreen(Math.round(b.x), front);
+      const [x1, y1] = toScreen(Math.round(b.x) + b.w, front);
+      if (c.x >= x1 || c.x + c.w <= x0) return c;
+      const y = y0 + (y1 - y0) * clamp((c.x - x0) / (x1 - x0), 0, 1);
+      return { ...c, y: Math.max(c.y, Math.ceil(y) + fs) };
+    }
     const [x0, y0] = cam.toScreen(b.x + 1, b.y);
     const [x1, y1] = cam.toScreen(b.x + b.w - 1, b.y + b.h - 2);
     const x = x1 - x0 >= c.w ? clamp(c.x, x0, x1 - c.w) : c.x;
@@ -220,7 +234,7 @@ export function drawLabels(g: CanvasRenderingContext2D, crew: Crew, cam: Camera,
   }
 
   // how many free-floating labels the screen can take before it turns to soup
-  const onScreen = ws.filter((w) => { const [x, y] = cam.toScreen(w.x, w.y); return x > -20 && y > -20 && x < cam.vw + 20 && y < cam.vh + 20; }).length;
+  const onScreen = ws.filter((w) => { const [x, y] = toScreen(w.x, w.y); return x > -20 && y > -20 && x < cam.vw + 20 && y < cam.vh + 20; }).length;
   const budget = Math.max(4, Math.floor((cam.vw * cam.vh) / (lineH * lineH * 90)));
   const crowded = onScreen * 2 > budget;
   let spent = 0;
@@ -231,7 +245,7 @@ export function drawLabels(g: CanvasRenderingContext2D, crew: Crew, cam: Camera,
   };
   /* Labels stay inside the worker's own zone (the office, or the cloud wing behind its glass). */
   const zoneOf = (w: Worker) => {
-    if(crew.meetingMember(w.id))return {x0:edge,x1:cam.vw-edge};
+    if(o.project || crew.meetingMember(w.id))return {x0:edge,x1:cam.vw-edge};
     const r = w.seat.block.zone === "cloud" && crew.layout.wing ? crew.layout.wing : crew.layout.main;
     const [x0] = cam.toScreen(r.x + 4, 0);
     const [x1] = cam.toScreen(r.x + r.w - 4, 0);
@@ -248,9 +262,14 @@ export function drawLabels(g: CanvasRenderingContext2D, crew: Crew, cam: Camera,
     const hov = crew.hovered === w.id;
     // Waiting is drawn in the world (raised hand, a bobbing "!") and always gets its chip below; it doesn't force the name tag.
     const vip = sel || hov || w.show?.kind === "flip";
-    const h = crew.headPos(w);
-    const [hx, hy] = cam.toScreen(h.x, h.y);
-    const [, fy] = cam.toScreen(w.x, w.y);
+    const figure = o.project ? crew.angledFigure(w, now) : null;
+    const [fx, fy] = toScreen(figure?.x ?? w.x, figure?.y ?? w.y);
+    let hx = fx, hy = fy;
+    if (figure) hy += figure.bounds.top * z;
+    else {
+      const h = crew.headPos(w);
+      [hx, hy] = toScreen(h.x, h.y);
+    }
     if (hx < -100 || hx > cam.vw + 100 || hy < -100 || fy > cam.vh + 100) continue;
     const ink = brandInk(w.agent);
 
@@ -297,8 +316,10 @@ export function drawLabels(g: CanvasRenderingContext2D, crew: Crew, cam: Camera,
     // --- the tag above the head: mood if set, else agent / role
     const mood = w.mood;
     const moodText = mood ? asciiOnly(mood.text) || (mood.emoji ? "" : mood.text) : "";
-    let name = w.intern ? (w.role || "intern") : SHORT[w.agent] ?? BRAND[w.agent]?.name ?? w.agent;
-    if (sel || hov) name = `${w.intern ? name : BRAND[w.agent]?.name ?? name}${w.model ? " · " + shortModel(w.model) : ""}`;
+    const multica = w.agent === "omp" && w.orchestration?.provider === "multica";
+    const sleeper = waitingAgentName(w.id);
+    let name = sleeper ?? (multica ? personName(w.id) : w.intern ? (w.role || "intern") : SHORT[w.agent] ?? BRAND[w.agent]?.name ?? w.agent);
+    if ((sel || hov) && !multica && !sleeper) name = `${w.intern ? name : BRAND[w.agent]?.name ?? name}${w.model ? " · " + shortModel(w.model) : ""}`;
     const showMood = !!mood && !flipping;
     const label = showMood && !sel && !hov ? fit(FONT(), moodText, 30 * 6) : fit(FONT(), name, sel || hov ? 40 * 6 : 16 * 6);
     const emojiPx = Math.round(9 * fs);
@@ -308,7 +329,7 @@ export function drawLabels(g: CanvasRenderingContext2D, crew: Crew, cam: Camera,
     const tagH = lineH + pad + (showMood ? fs * 2 : 0);
     const zoomedIn = 74 * z > 520;
     // remote pods mix agents, so their people carry a name tag when there is room
-    const wantTag = !flipping && (vip || showMood || (!folded(w) && (((w.intern || w.remote) && !crowded) || zoomedIn)));
+    const wantTag = !flipping && (vip || showMood || (!folded(w) && (sleeper || ((w.intern || w.remote) && !crowded) || zoomedIn)));
     if (wantTag && (vip || spent < budget)) {
       const lift = (w.needsHuman || (w.seated && w.act === "thinking" && !mood)) ? 20 * z : 4 * z;
       const ty = Math.round(hy - tagH - lift);
@@ -391,7 +412,10 @@ export function drawLabels(g: CanvasRenderingContext2D, crew: Crew, cam: Camera,
       const s = fit(FONT(), raw, (sel ? 44 : 26) * 6);
       const cw = textW(s, fs) + pad * 2 + 4 * fs;
       const cy = Math.round(fy + 6 * z);
-      const cands: Box[] = [0, 1, -1].map((k) => (crew.meetingMember(w.id)?(b:Box)=>b:(b:Box)=>onRug(w.seat.block,b))(inZone(w, { x: inX(hx - cw / 2 + k * cw * 0.6, cw), y: cy + (k ? Math.round(lineH * 0.6) : 0), w: cw, h: lineH + pad })));
+      const cands: Box[] = [0, 1, -1].map((k) => {
+        const box = inZone(w, { x: inX(hx - cw / 2 + k * cw * 0.6, cw), y: cy + (k ? Math.round(lineH * 0.6) : 0), w: cw, h: lineH + pad });
+        return crew.meetingMember(w.id) ? box : atRug(w.seat.block, box, w.y);
+      });
       // A waiting worker's chip may cover a pod sign, never another label: with no such spot, or in a pod
       // too narrow for them all, it joins the pod's "N need you" chip below instead.
       const pooled = w.needsHuman && !sel && !hov && foldAll.has(w.seat.block);
@@ -423,9 +447,9 @@ export function drawLabels(g: CanvasRenderingContext2D, crew: Crew, cam: Camera,
     if (!f.n || b.alpha < 0.5) continue;
     const s = f.shown ? `+${f.n} more need${f.n === 1 ? "s" : ""} you` : f.n === 1 ? "needs you" : `${f.n} need you`;
     const cw = textW(s, fs) + pad * 2 + 4 * fs;
-    const [, fy] = cam.toScreen(f.at.x, f.at.y);
-    const [px0] = cam.toScreen(b.x + 2, 0);
-    const [px1] = cam.toScreen(b.x + b.w - 2, 0);
+    const [, fy] = toScreen(f.at.x, f.at.y);
+    const [px0] = toScreen(b.x + 2, o.project ? f.at.y : 0);
+    const [px1] = toScreen(b.x + b.w - 2, o.project ? f.at.y : 0);
     const mid = (px0 + px1) / 2;
     const ch = lineH + pad;
     const cy = Math.round(fy + 6 * z);
@@ -434,7 +458,7 @@ export function drawLabels(g: CanvasRenderingContext2D, crew: Crew, cam: Camera,
       { x: Math.round(px1 - cw), y: cy, w: cw, h: ch },
       { x: Math.round(px0), y: cy, w: cw, h: ch },
       { x: Math.round(mid - cw / 2), y: cy + ch + fs, w: cw, h: ch },
-    ].map((c) => onRug(b, { ...c, x: inX(c.x, cw) }));
+    ].map((c) => atRug(b, { ...c, x: inX(c.x, cw) }, f.at.y));
     // Over a sign if it must, never over another label (the raised hands still say who waits).
     const chip = tryPlace(cands, false) ?? cands.find((c) => !placed.some((p) => hit(p, c)));
     if (!chip) continue;
@@ -469,7 +493,7 @@ export function drawLabels(g: CanvasRenderingContext2D, crew: Crew, cam: Camera,
     const box = (txt: string, x: number | "mid" | "right", y: number) => {
       const w = textW(txt, fs) + pad * 2 + 12 * fs;
       const bx = x === "mid" ? mid - w / 2 : x === "right" ? podR - w : x;
-      return { ...onRug(b, { x: Math.round(bx), y, w, h: ch }), text: txt };
+      return { ...atRug(b, { x: Math.round(bx), y, w, h: ch }), text: txt };
     };
     // longest text first, shortened step by step ("… · fork ×4 · +1"), centred under the bench or at the pod's end
     const texts = [long];

@@ -39,6 +39,62 @@ test('external ingestion is opt-in, authenticated and rejects browser origins', 
   assert.equal((await on.send({ events: [] }, { Origin: 'https://other.example' })).status, 403);
 });
 
+test('workspace workflow source shows CI and a sleeping desk until the corresponding live run arrives', async t => {
+  const { config, send, srv } = await office(t);
+  const workspaceId = crypto.randomUUID(), issueId = crypto.randomUUID(), agentId = crypto.randomUUID();
+  const workflowToken = 'b'.repeat(64);
+  writeFileSync(config, JSON.stringify({ version: 2, sources: {
+    [sourceId]: { ...source, workspaceId },
+    workflow: { ...source, token: workflowToken, workspaceId, workflow: true },
+  } }));
+  const checks = [{ id: crypto.randomUUID(), identifier: 'TECCL-11', number: 28, state: 'running', running: 1, pending: 0, passed: 5, failed: 0 }];
+  const workflow = { waiting: [{ issueId, identifier: 'TECCL-11', agentId, agentName: 'Anders', reason: 'CI or pull request' }], checks };
+  assert.equal((await send({ events: [], workflow })).status, 400);
+  const sendWorkflow = data => send({ sourceId: 'workflow', events: [], ...data }, { Authorization: `Bearer ${workflowToken}` });
+  assert.equal((await sendWorkflow({ workflow, events: [event('session_start')] })).status, 400);
+  assert.equal((await sendWorkflow({ workflow })).status, 202);
+  const snapshot = async () => (await fetch(`${srv.url}/api/snapshot`)).json();
+  const sleeping = await snapshot();
+  assert.deepEqual(sleeping.ciChecks, checks);
+  assert.equal(sleeping.workers[0].status, 'idle');
+  assert.match(sleeping.workers[0].workerId, /^multica-wait:/);
+  assert.match(sleeping.workers[0].summary, /Awaiting Multica wakeup/);
+  assert.equal(sleeping.hosts?.length ?? 0, 0);
+  assert.equal((await send({ events: [event('session_start', 'actual', {
+    multicaAgentName: 'Anders', orchestration: { provider: 'multica', role: 'member', issueId, taskId: crypto.randomUUID(), workflowStatus: 'in_progress' },
+  })] })).status, 202);
+  assert.deepEqual((await snapshot()).workers.map(w => w.workerId), ['external:sandbox-a:actual']);
+  assert.equal((await sendWorkflow({ workflow: { waiting: [], checks: [], stages: [{ issueId, status: 'in_review', name: 'In Review' }] } })).status, 202);
+  const active = await snapshot();
+  assert.deepEqual(active.ciChecks, []);
+  assert.equal(active.workers[0].orchestration.workflowName, 'In Review');
+  assert.equal(active.workers[0].status, 'session_start');
+  assert.equal((await sendWorkflow({ workflow: { waiting: [], checks: [] } })).status, 202);
+  assert.equal((await snapshot()).workers[0].orchestration.workflowStatus, 'in_progress');
+});
+
+test('sandbox resources remain visible without a run and stay inside their workspace snapshot', async t => {
+  const { config, send } = await office(t);
+  const workspaceId = crypto.randomUUID();
+  const workflowToken = 'b'.repeat(64);
+  writeFileSync(config, JSON.stringify({ version: 2, sources: {
+    [sourceId]: { ...source, workspaceId },
+    workflow: { ...source, token: workflowToken, workspaceId, workflow: true },
+  } }));
+  const resources = { sampledAt: new Date().toISOString(), cpuCores: 1.25, cpuLimitCores: 4,
+    memoryBytes: 1024, memoryLimitBytes: 4096, diskUsedBytes: 20, diskTotalBytes: 100 };
+  assert.equal((await send({ events: [], resources })).status, 202);
+  const read = data => send({ sourceId: 'workflow', events: [], ...data }, { Authorization: `Bearer ${workflowToken}` });
+  const response = await read({ wantSnapshot: true });
+  assert.equal(response.status, 202, response.body);
+  const snapshot = JSON.parse(response.body).snapshot;
+  assert.equal(snapshot.workers.length, 0);
+  assert.deepEqual(snapshot.hosts[0].resources, resources);
+  assert.equal(snapshot.hosts[0].workspaceId, workspaceId);
+  assert.equal((await read({ resources })).status, 400);
+  assert.equal((await send({ events: [], resources: { ...resources, memoryBytes: -1 } })).status, 400);
+});
+
 test('OMP workers and helpers are namespaced and sandbox identity is server-owned', async t => {
   const { state, send } = await office(t);
   const response = await send({ events: [event('session_start'), event('subagent_start', 'child', { parentId: 'main', role: 'researcher', project: 'spoof', host: { kind: 'ssh', id: 'other', name: 'other' } })] });
@@ -51,6 +107,98 @@ test('OMP workers and helpers are namespaced and sandbox identity is server-owne
   assert.notEqual(main.workerId, 'main');
   assert.equal(child.parentId, main.workerId);
   assert.equal(child.role, 'researcher');
+});
+
+test('Multica issue stage reaches the worker snapshot without issue content', async t => {
+  const {state,send}=await office(t);
+  const orchestration={provider:'multica',role:'solo',taskId:'task-1',issueId:'issue-1',workflowStatus:'planning',workflowName:'Planning'};
+  const response=await send({events:[event('session_start','main',{orchestration})]});
+  assert.equal(response.status,202,response.body);
+  assert.deepEqual(state.snapshot().workers[0].orchestration,orchestration);
+  const bad=await send({events:[event('plan','main',{orchestration:{...orchestration,workflowName:'Private\ntext'}})]});
+  assert.equal(bad.status,400);
+});
+
+test('Multica agent name survives ingestion on separate runs and helpers', async t => {
+  const {state,send}=await office(t);
+  const orchestration=id=>({provider:'multica',role:'solo',taskId:id});
+  const events=[event('session_start','one',{orchestration:orchestration('task-one'),multicaAgentName:'Teck Multi'}),
+    event('session_start','two',{orchestration:orchestration('task-two'),multicaAgentName:'Teck Multi'}),
+    event('subagent_start','helper',{parentId:'one',orchestration:orchestration('task-one'),multicaAgentName:'Teck Multi',role:'Researcher'})];
+  const result=await send({events});
+  assert.equal(result.status,202,result.body);
+  const workers=state.snapshot().workers;
+  assert.equal(workers.length,3);
+  assert.equal(new Set(workers.map(w=>w.workerId)).size,3);
+  assert.ok(workers.every(w=>w.multicaAgentName==='Teck Multi'));
+  assert.equal(workers.find(w=>w.parentId)?.role,'Researcher');
+});
+
+test('OMP plan review states survive snapshots without changing work activity', async t => {
+  const {state,send}=await office(t);
+  const orchestration={provider:'multica',role:'solo',taskId:'task-1',issueId:'issue-1'};
+  assert.equal((await send({events:[event('session_start','main',{orchestration}),event('thinking','main',{orchestration}),event('plan','main',{orchestration,planReview:'awaiting'})]})).status,202);
+  let w=state.snapshot().workers[0];
+  assert.equal(w.planReview,'awaiting');
+  assert.equal(w.status,'thinking');
+  assert.equal((await send({events:[event('plan','main',{orchestration,planReview:'approved'})]})).status,202);
+  w=state.snapshot().workers[0];
+  assert.equal(w.planReview,'approved');
+  assert.equal((await send({events:[event('plan','main',{orchestration,planReview:'auto_approved'})]})).status,202);
+  assert.equal(state.snapshot().workers[0].planReview,'auto_approved');
+  assert.equal(w.status,'thinking');
+  assert.equal((await send({events:[event('plan','main',{planReview:'untrusted'})]})).status,400);
+  assert.equal(state.snapshot().workers[0].planReview,'auto_approved');
+});
+
+test('plan approval notices outlive agents, require workspace credentials, and clear on status change', async t => {
+  const config=join(temp,`${crypto.randomUUID()}.json`);
+  writeFileSync(config,JSON.stringify({version:2,sources:{[sourceId]:{token,workspaceId:'workspace-one',host:source.host}}}));
+  const state=new OfficeState(),srv=await startServer({state,port:0,externalConfig:config,observerOnly:true});
+  t.after(()=>srv.close());
+  const post=async (body,authorization=`Bearer ${token}`)=>fetch(`${srv.url}/api/ingest`,{method:'POST',headers:{'content-type':'application/json',authorization},body:JSON.stringify({version:1,sourceId,events:[],...body})});
+  const notice={issueId:'issue-one',identifier:'TECK-42'};
+  assert.equal((await post({approvalNotices:[notice]},'Bearer wrong')).status,401);
+  assert.equal((await post({approvalNotices:[{...notice,identifier:'bad\nline'}]})).status,400);
+  assert.equal((await post({approvalNotices:[notice]})).status,202);
+  assert.equal((await post({events:[event('session_start','main'),event('session_end','main')]})).status,202);
+  let snapshot=await (await fetch(`${srv.url}/api/snapshot`)).json();
+  assert.deepEqual(snapshot.approvalNotices,[{...notice,workspaceId:'workspace-one'}]);
+  assert.equal(snapshot.workers.length,0);
+  assert.equal((await post({approvalNotices:[]})).status,202);
+  snapshot=await (await fetch(`${srv.url}/api/snapshot`)).json();
+  assert.deepEqual(snapshot.approvalNotices,[]);
+});
+
+test('stale approval notices expire when the Multica watcher stops reporting',async t=>{
+  const config=join(temp,`${crypto.randomUUID()}.json`);
+  writeFileSync(config,JSON.stringify({version:2,sources:{[sourceId]:{token,workspaceId:'workspace-one',host:source.host}}}));
+  let now=Date.now(),sweep;
+  const state=new OfficeState(),ingest=createExternalIngest(config,state,{now:()=>now,schedule:fn=>{sweep=fn;return {unref(){}};},cancel:()=>{}});
+  const server=createServer((req,res)=>{void ingest.handle(req,res);});
+  server.listen(0,'127.0.0.1');await once(server,'listening');
+  t.after(()=>{ingest.close();server.close();});
+  const response=await fetch(`http://127.0.0.1:${server.address().port}/api/ingest`,{method:'POST',headers:{'content-type':'application/json',authorization:`Bearer ${token}`},body:JSON.stringify({version:1,sourceId,events:[],approvalNotices:[{issueId:'issue-one',identifier:'TECK-42'}]})});
+  assert.equal(response.status,202);
+  assert.equal(ingest.approvalNotices().length,1);
+  now+=91_000;sweep();
+  assert.deepEqual(ingest.approvalNotices(),[]);
+});
+
+test('approval changes reach connected viewers without a page refresh',async t=>{
+  const config=join(temp,`${crypto.randomUUID()}.json`);
+  writeFileSync(config,JSON.stringify({version:2,sources:{[sourceId]:{token,workspaceId:'workspace-one',host:source.host}}}));
+  const state=new OfficeState(),srv=await startServer({state,port:0,externalConfig:config,observerOnly:true});
+  t.after(()=>srv.close());
+  const abort=new AbortController();t.after(()=>abort.abort());
+  const stream=await fetch(`${srv.url}/events`,{signal:abort.signal});
+  const reader=stream.body.getReader();await reader.read();
+  const response=await fetch(`${srv.url}/api/ingest`,{method:'POST',headers:{'content-type':'application/json',authorization:`Bearer ${token}`},body:JSON.stringify({version:1,sourceId,events:[],approvalNotices:[{issueId:'issue-one',identifier:'TECK-42'}]})});
+  assert.equal(response.status,202);
+  let data='';
+  for(let i=0;i<4&&!data.includes('event: approvals');i++)data+=new TextDecoder().decode((await reader.read()).value);
+  assert.match(data,/event: approvals\ndata: .*TECK-42/);
+  await reader.cancel();
 });
 
 test('retry delivery and heartbeats never duplicate tool counts or change activity', async t => {
@@ -217,37 +365,15 @@ test('helper approval/continuation waits and parents supervising busy descendant
   o.advance(30000);await o.send([],ids);o.advance(31000);await o.send([],ids);assert.equal(o.state.snapshot().workers.length,5);
 });
 
-test('meeting membership is exact, main-only, source scoped and survives reconnect without changing activity',async t=>{
- const {state,send}=await office(t),cmd=(workerId,action,id='handoff',extra={})=>event('meeting',workerId,{nativeKind:'main',meeting:{action,id,...extra}});
- await send({events:[event('session_start','a',{nativeKind:'main'}),event('session_start','b',{nativeKind:'main'}),event('subagent_start','helper',{parentId:'a',nativeKind:'sub'}),event('session_start','orphan',{nativeKind:'sub'}),event('tool_start','a',{nativeKind:'main',tool:'read'})]});
- const before=state.snapshot().workers.find(w=>w.workerId.endsWith(':a'));
- await send({events:[cmd('a','start','handoff',{title:'Handoff',agenda:'Check contract'})]});
- let meeting=state.snapshot().meetings[0];assert.deepEqual(meeting.participants,[before.workerId]);
- assert.equal(meeting.ownerId,before.workerId);assert.equal(meeting.sourceId,sourceId);
- const after=state.snapshot().workers.find(w=>w.workerId===before.workerId);assert.equal(after.status,before.status);assert.equal(after.lastTs,before.lastTs);assert.equal(after.toolCalls,before.toolCalls);
- assert.equal((await send({events:[cmd('helper','join')]})).status,202);
- assert.equal((await send({events:[cmd('orphan','join')]})).status,202);
- assert.deepEqual(state.snapshot().meetings[0].participants,[before.workerId],'even orphan helpers cannot become main by spoofing a later event');
- assert.equal((await send({events:[event('meeting','helper',{parentId:'a',nativeKind:'sub',meeting:{action:'join',id:'handoff'}})]})).status,400);
- await send({events:[cmd('b','join'),cmd('b','update','handoff',{decision:'Unauthorized'}),cmd('b','end')]});
- meeting=state.snapshot().meetings[0];assert.equal(meeting.participants.length,2);assert.equal(meeting.decision,undefined);
- await send({events:[cmd('a','update','handoff',{decision:'Accepted contract'})]});
- const snap=JSON.parse((await send({events:[],wantSnapshot:true})).body).snapshot;
- assert.equal(snap.meetings[0].decision,'Accepted contract');assert.ok(snap.recent.some(e=>e.kind==='meeting'&&e.meetings[0]?.participants.length===2));
- await send({events:[cmd('b','leave')]});assert.equal(state.snapshot().meetings[0].participants.length,1);
- await send({events:[event('session_end','a')]});assert.deepEqual(state.snapshot().meetings,[]);
- await send({events:[cmd('a','start','late',{title:'No resurrection'})]});assert.deepEqual(state.snapshot().meetings,[]);
-});
-
-test('separate meetings do not auto-invite other Runs and an owner ending a meeting clears membership',async t=>{
- const {state,send}=await office(t);await send({events:[event('session_start','a',{nativeKind:'main'}),event('session_start','b',{nativeKind:'main'})]});
- const c=(workerId,action,id,title)=>event('meeting',workerId,{nativeKind:'main',meeting:{action,id,...(title?{title}:{})}});
- await send({events:[c('a','start','first','First'),c('b','start','second','Second')]});
- assert.equal(state.snapshot().meetings.length,2);assert.ok(state.snapshot().meetings.every(m=>m.participants.length===1));
- await send({events:[c('b','join','first')]});assert.equal(state.snapshot().meetings.find(m=>m.id==='second').participants.length,0);
- await send({events:[c('a','end','first')]});assert.deepEqual(state.snapshot().meetings.map(m=>m.id),['second']);
- const replay=event('meeting','b',{nativeKind:'main',meeting:{action:'update',id:'second',decision:'password=private-value'}});
- await send({events:[replay]});const first=state.snapshot().meetings;await send({events:[replay]});assert.deepEqual(state.snapshot().meetings,first);assert.ok(!JSON.stringify(first).includes('private-value'));
+test('legacy meeting events drain without adding an invisible meeting to the Office',async t=>{
+ const {state,send}=await office(t);
+ await send({events:[event('session_start','a',{nativeKind:'main'})]});
+ const before=state.snapshot().workers[0];
+ const result=await send({events:[event('meeting','a',{nativeKind:'main',meeting:{action:'start',id:'old-room',title:'Old room'}})]});
+ assert.equal(result.status,202);
+ assert.deepEqual(state.snapshot().meetings,[]);
+ assert.deepEqual(state.snapshot().workers[0],before);
+ assert.equal(state.snapshot().recent.filter(e=>e.kind==='meeting').length,0);
 });
 
 
@@ -259,6 +385,13 @@ test('quiet observer heartbeats keep the source online without inventing worker 
  o.advance(60001);o.tick();let lost=o.state.snapshot();assert.equal(lost.hosts[0].online,false);assert.equal(lost.hosts[0].error,'Observer heartbeat timed out');
  o.tick();assert.equal(o.state.recent().filter(e=>e.kind==='host_status'&&!e.hostStatus.online).length,1);
  await o.send([]);assert.equal(o.state.snapshot().hosts[0].online,true);assert.equal(o.state.snapshot().workers.length,0,'reconnection alone never fabricates an agent');
+});
+test('ended sessions do not report the observer host offline when its heartbeat stops',async t=>{
+ const o=await timedOffice(t);
+ await o.send([event('session_start'),event('session_end')]);
+ o.advance(60001);o.tick();
+ assert.equal(o.state.snapshot().workers.length,0);
+ assert.equal(o.state.recent().filter(e=>e.kind==='host_status'&&!e.hostStatus.online).length,0);
 });
 test('untrusted packets cannot forge host health; snapshots scope observer status to their source',async t=>{
  const {state,send}=await office(t);

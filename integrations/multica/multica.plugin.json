@@ -1,0 +1,43 @@
+{
+  "manifest_version": 1,
+  "key": "dk.tecklab.agent-office",
+  "name": "Agent Office",
+  "version": "1.1.0",
+  "description": "Shows live agent helpers and sandbox resources in Multica and workflow activity in Agent Office.",
+  "author": { "name": "Teck Lab", "url": "https://github.com/Teck-Lab" },
+  "scopes": ["issues:read", "tasks:read", "net:agent-office.example.com"],
+  "contributes": {
+    "surfaces": [
+      { "key": "issue_status", "type": "issue_panel", "name": "Agent Office", "entry": "ui/main.js", "platforms": ["web", "desktop"] },
+      { "key": "workspace_status", "type": "sidebar_panel", "name": "Agent Office", "entry": "ui/main.js", "platforms": ["web", "desktop"] }
+    ],
+    "hooks": [
+      {
+        "key": "live_status",
+        "name": "Live agent and sandbox status",
+        "description": "Returns workspace-scoped live helpers and sandbox resources to a signed-in panel viewer.",
+        "triggers": ["ui"],
+        "transport": { "type": "http", "url": "https://agent-office.example.com/hooks/multica" },
+        "timeout_ms": 8000
+      },
+      {
+        "key": "activity",
+        "name": "Refresh Agent Office",
+        "description": "Refreshes workflow activity when issues and runs change.",
+        "triggers": ["event"],
+        "events": ["issue.created", "issue.updated", "issue.status_changed", "task.started", "task.completed", "task.failed"],
+        "transport": { "type": "http", "url": "https://agent-office.example.com/hooks/multica" },
+        "timeout_ms": 8000
+      },
+      {
+        "key": "reconcile",
+        "name": "Check parent handoffs",
+        "description": "Checks approved parent work for stalled handoffs.",
+        "triggers": ["schedule"],
+        "schedule": { "cron": "*/5 * * * *", "timezone": "UTC" },
+        "transport": { "type": "http", "url": "https://agent-office.example.com/hooks/multica" },
+        "timeout_ms": 8000
+      }
+    ]
+  }
+}

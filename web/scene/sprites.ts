@@ -9,6 +9,8 @@
 import type { AgentKind } from "../../src/shared/events.ts";
 import { BRAND_ART, C, HAIRS, SKINS, mix } from "./palette.ts";
 import { bitmap, hash, pick, rng, type Bitmap } from "./util.ts";
+import { ANGLE_COS, ANGLE_SIN, ANGLED_CHAIR_SEAT_H, ANGLED_STOOL_SEAT_H, projectOffset } from "./isometric.ts";
+import { paintFace } from "./depth-art.ts";
 
 export type Dir = "down" | "up" | "left" | "right";
 export type Pose =
@@ -1026,11 +1028,11 @@ function specFor(pose: Pose, dir: Dir, frame: number): Spec {
 
 const SIT_DROP = 3;
 
-function compose(look: Look, pose: Pose, dir: Dir, frame: number): Bitmap {
-  const sp = specFor(pose, dir, frame);
+function compose(look: Look, pose: Pose, dir: Dir, frame: number, view?: Dir): Grid {
+  const sp = specFor(pose, view ?? dir, frame);
   const map = colours(look);
   const grid: Grid = new Array(W * H).fill(null);
-  const d = sp.dir;
+  const d = view ?? sp.dir;
   const side = d === "left" || d === "right";
   const flip = d === "left";
   const hv: "down" | "up" | "side" = side ? "side" : d === "up" ? "up" : "down";
@@ -1076,7 +1078,7 @@ function compose(look: Look, pose: Pose, dir: Dir, frame: number): Bitmap {
     if (a.length) stamp(grid, a, 0 + hdy, map, hdx, flip);
   }
   if (sp.arms === "lean") stamp(grid, LEAN_HEAD_ARMS, HEAD_Y + 4 + hdy, map, 0, flip);
-  return rasterize(grid);
+  return grid;
 }
 
 function rasterize(grid: Grid): Bitmap {
@@ -1111,10 +1113,106 @@ export function sprite(look: Look, pose: Pose, dir: Dir, frame: number): Bitmap 
   if (!b) {
     // composing is cheap; keep memory flat over a long day of subagents
     if (cache.size > 4000) cache.clear();
-    b = compose(look, pose, dir, frame);
+    b = rasterize(compose(look, pose, dir, frame));
     cache.set(key, b);
   }
   return b;
+}
+
+const ANGLED_ORIGIN_X = 14, ANGLED_ORIGIN_Y = 36, ANGLED_OVERSAMPLE = 2;
+type Face = { ink: string; depth: number; corners: [number, number][] };
+interface AngledPerson {
+  image: Bitmap;
+  left: number;
+  top: number;
+  width: number;
+  height: number;
+  bounds: { left: number; right: number; top: number; bottom: number };
+}
+
+const angledPeople = new Map<string, AngledPerson>();
+
+/** Build visible surfaces from the front and profile of the same animation frame. */
+export function angledPerson(look: Look, pose: Pose, dir: Dir, frame: number): AngledPerson {
+  const key = `${look.key}|${pose}|${dir}|${frame}`;
+  const cached = angledPeople.get(key);
+  if (cached) return cached;
+  const spec = specFor(pose, dir, frame);
+  const facing = spec.dir;
+  const across = facing === "left" || facing === "right";
+  const front = compose(look, pose, dir, frame, facing === "up" || facing === "right" ? "up" : "down");
+  const profile = compose(look, pose, dir, frame, facing === "up" || facing === "left" ? "left" : "right");
+  const xy = across ? profile : front;
+  const yz = across ? front : profile;
+  const seat = spec.sit ? look.intern ? ANGLED_STOOL_SEAT_H : ANGLED_CHAIR_SEAT_H : 0;
+  const pixelH = spec.sit ? 1.1 : 1.24;
+  let last = H;
+  if (seat) while (last > 0 && !front.slice((last - 1) * W, last * W).some(Boolean)) last--;
+  const sx = across ? 0.8 : 1, sy = across ? 1 : 0.8;
+  const faces: Face[] = [];
+  const bounds = { left: 0, right: 0, top: 0, bottom: 0 };
+  const add = (ink: string, x: number, y: number, height: number, corners: [number, number, number][]) => {
+    const points = corners.map(([px, py, z]) => projectOffset(px, py, z));
+    for (const [px, py] of points) {
+      bounds.left = Math.min(bounds.left, px);
+      bounds.right = Math.max(bounds.right, px);
+      bounds.top = Math.min(bounds.top, py);
+      bounds.bottom = Math.max(bounds.bottom, py);
+    }
+    faces.push({ ink, depth: y * ANGLE_COS - x * ANGLE_SIN + height / 2, corners: points });
+  };
+  const sample = (grid: Grid, a: number, row: number) =>
+    a >= 0 && a < W && row >= 0 && row < H ? grid[row * W + a] : null;
+  const occupied = (x: number, y: number, row: number) => {
+    if (!sample(xy, x, row) || !sample(yz, y, row)) return false;
+    // At the bottom of a stride, match each visible shoe to one side of the body.
+    if (pose !== "walk" && pose !== "carry" || row < LEG_Y + 2 || (frame & 1)) return true;
+    const axis = across ? x : y, other = across ? y : x;
+    return (axis < W / 2) === ((other < W / 2) !== (frame === 2));
+  };
+  const block = (x: number, y: number, w: number, d: number, z: number, h: number, ink: string, tape = false) => {
+    const right = x + w, near = y + d, top = z + h;
+    add(mix(ink, C.ink, 0.32), x, y + d / 2, z + h / 2, [[x,y,top],[x,near,top],[x,near,z],[x,y,z]]);
+    add(ink, x + w / 2, near, z + h / 2, [[x,near,top],[right,near,top],[right,near,z],[x,near,z]]);
+    add(mix(ink, C.white, 0.26), x + w / 2, y + d / 2, top, [[x,y,top],[right,y,top],[right,near,top],[x,near,top]]);
+    if (tape) {
+      const seam = top + 0.05, mid = x + w / 2;
+      add(C.wood3, mid, y + d / 2, seam, [[mid-0.7,y,seam],[mid+0.7,y,seam],[mid+0.7,near,seam],[mid-0.7,near,seam]]);
+    }
+  };
+  if (seat) {
+    for (const x of [-3.2, 1]) {
+      block(x, -5, 2.2, 2.5, 1.3, seat - 1.3, look.pants);
+      block(x - 0.2, -6.6, 2.6, 3.7, 0, 1.4, look.shoes);
+    }
+  }
+  for (let row = 0; row < last; row++) for (let x = 0; x < W; x++) for (let y = 0; y < W; y++) {
+    if (!occupied(x, y, row)) continue;
+    const a = (x - W / 2) * sx, b = (y - W / 2) * sy;
+    const right = a + sx, near = b + sy;
+    const z = seat + (last - row - 1) * pixelH, top = z + pixelH;
+    const frontInk = sample(xy, x, row)!, sideInk = sample(yz, y, row)!;
+    if (!occupied(x - 1, y, row)) add(mix(sideInk, C.ink, 0.28), a, b + sy / 2, z + pixelH / 2,
+      [[a,b,top],[a,near,top],[a,near,z],[a,b,z]]);
+    if (!occupied(x, y + 1, row)) add(frontInk, a + sx / 2, near, z + pixelH / 2,
+      [[a,near,top],[right,near,top],[right,near,z],[a,near,z]]);
+    if (!occupied(x, y, row - 1)) add(mix(frontInk, C.white, 0.2), a + sx / 2, b + sy / 2, top,
+      [[a,b,top],[right,b,top],[right,near,top],[a,near,top]]);
+  }
+  if (pose === "carry") {
+    const x = facing === "left" ? -8.5 : facing === "right" ? 3.5 : -3.5;
+    const y = facing === "up" ? -8.5 : facing === "down" ? 3.5 : -3.5;
+    block(x, y, across ? 5 : 7, across ? 7 : 5, 11.5 - spec.bob, 5, C.wood5, true);
+  }
+  const width = ANGLED_ORIGIN_X * 2, height = ANGLED_ORIGIN_Y + 5;
+  const image = bitmap(width * ANGLED_OVERSAMPLE, height * ANGLED_OVERSAMPLE);
+  image.g.setTransform(ANGLED_OVERSAMPLE, 0, 0, ANGLED_OVERSAMPLE, ANGLED_ORIGIN_X * ANGLED_OVERSAMPLE, ANGLED_ORIGIN_Y * ANGLED_OVERSAMPLE);
+  faces.sort((a, b) => a.depth - b.depth);
+  for (const face of faces) paintFace(image.g, face.ink, face.corners);
+  const result = { image, left: -ANGLED_ORIGIN_X, top: -ANGLED_ORIGIN_Y, width, height, bounds };
+  if (angledPeople.size > 1400) angledPeople.clear();
+  angledPeople.set(key, result);
+  return result;
 }
 
 /** Solid silhouette of a sprite, for selection glows. */

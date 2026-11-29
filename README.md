@@ -59,9 +59,9 @@ Written in TypeScript by [@bas3line](https://github.com/bas3line). `npx theagent
   <img src="docs/logos/boat.svg" width="26" alt="boat">
 </p>
 
-## Teck OMP / Docker Sandboxes
+## Multica + OMP observer
 
-This fork adds authenticated push-based observation for OMP, including native helper relationships and Docker Sandboxes pods. Orca can manage a local browser/server and sandbox reverse tunnels. See [external observer integration](docs/EXTERNAL-EVENTS.md). Agent launching remains disabled in this integration.
+This fork can watch Multica-launched OMP runs through a separate Agent Office service. Direct runs and squad leaders appear in Office; delegated members appear in Cloud, regardless of the machine running them. The OMP package includes five visual/peer MCP tools. The observer container has no agent or host controls. The active UI has no meeting room, floor picker, or OMP task board; Appearance is in the View toolbar. See [local Multica setup](docs/MULTICA-LOCAL.md) and the [implementation plan](docs/MULTICA-OMP-PLAN.md). The older [external event notes](docs/EXTERNAL-EVENTS.md) describe the legacy integration.
 
 ## Why
 

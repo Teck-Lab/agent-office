@@ -103,7 +103,7 @@ export function createTopbar(opts: { onNeedsYou?: () => void } = {}): Topbar {
     chips.set(a, { el, ticker });
     agentsEl.append(el);
   }
-  const hostsEl = h("div", { class: "legend-hosts", attrs: { role: "group", "aria-label": "Remote hosts", hidden: true } });
+  const hostsEl = h("div", { class: "legend-hosts", attrs: { role: "group", "aria-label": "Execution sources", hidden: true } });
   const more = h("span", { class: "agent-chip legend-more", attrs: { hidden: true, "aria-label": "more agents and hosts" } });
   const legend = h("div", { class: "island legend glass", attrs: { hidden: true } }, agentsEl, hostsEl, more);
   let hostKey = "";
@@ -121,13 +121,13 @@ export function createTopbar(opts: { onNeedsYou?: () => void } = {}): Topbar {
       const names = of.map((x) => x.host.name || x.host.id);
       // ssh boxes are named, sandboxes are counted
       const value = kind === "ssh" && of.length <= 2 ? names.join(", ") : String(of.length);
-      const title = of.map((x) => `${x.host.name || x.host.id}: ${x.offline ? "offline" : `${x.workers} working`}`).join("\n");
+      const title = of.map((x) => `${x.host.name || x.host.id}: ${x.offline ? "offline" : `${x.workers} reporting`}`).join("\n") + "\nExecution source; Cloud is for delegated runs.";
       hostsEl.append(
         h(
           "span",
-          { class: `host-chip host-${kind}${down ? " is-down" : ""}`, attrs: { title, role: "img", "aria-label": `${hostName(kind)}: ${value}${down ? `, ${down} offline` : ""}` } },
+          { class: `host-chip host-${kind}${down ? " is-down" : ""}`, attrs: { title, role: "img", "aria-label": `${kind === "docker-sandbox" ? "Docker sources" : hostName(kind)}: ${value}${down ? `, ${down} offline` : ""}` } },
           hostLogo(kind),
-          h("span", { class: "host-kind", text: kind === "ssh" ? "ssh" : hostName(kind).replace(/ Sandbox$/, "") }),
+          h("span", { class: "host-kind", text: kind === "ssh" ? "ssh" : kind === "docker-sandbox" ? "Docker source" : hostName(kind).replace(/ Sandbox$/, "") }),
           h("span", { class: "host-count", text: value }),
           down ? h("span", { class: "host-down", text: of.length > 1 ? `${down} offline` : "offline" }) : null,
         ),
