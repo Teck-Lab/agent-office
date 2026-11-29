@@ -107,7 +107,7 @@ function outbox(home) {
 
 const text = (r) => r.result.content.map((c) => c.text).join("\n");
 
-test("legacy handshake negotiates the version and lists five tools", async () => {
+test("legacy handshake negotiates the version and lists the Office tools", async () => {
   const { home, proj } = fakeHome();
   const s = session({ home, cwd: proj });
   const init = await s.request(1, "initialize", legacyInit());

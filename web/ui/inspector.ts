@@ -9,6 +9,8 @@ import { ago, describe, fmtCount, statusOf, tidyPath, truncateMiddle } from "./f
 import { glyph, icon } from "./icons.ts";
 import { agentColor, agentName, hostBadge, hostLabel, isRemote, logo } from "./logos.ts";
 import type { Worker } from "./state.ts";
+import { PLAN_REVIEW_LABELS } from "../../src/shared/events.ts";
+import { personName, waitingAgentName } from "./person-name.ts";
 
 export interface Inspector {
   el: HTMLElement;
@@ -30,6 +32,10 @@ export function createInspector(opts: { onClose(): void; onFocus(workerId: strin
   const dot = h("span", { class: "status-dot" });
   const statusWord = h("span", { class: "status-word" });
   const statusWhat = h("span", { class: "status-what" });
+  const workflowValue = h("strong");
+  const workflowEl = h("div", { class: "ins-workflow", attrs: { hidden: true } }, h("span", { text: "Issue stage" }), workflowValue);
+  const planReviewValue = h("strong");
+  const planReviewEl = h("div", { class: "ins-workflow", attrs: { hidden: true } }, h("span", { text: "OMP plan" }), planReviewValue);
   const moodEl = h("div", { class: "ins-mood", attrs: { hidden: true } });
   const hostSlot = h("span", { class: "ins-host" });
   const metaList = h("dl", { class: "ins-meta" });
@@ -66,6 +72,8 @@ export function createInspector(opts: { onClose(): void; onFocus(workerId: strin
     ),
     moodEl,
     h("div", { class: "ins-status" }, dot, statusWord, statusWhat),
+    planReviewEl,
+    workflowEl,
     origin,
     metaList,
     h(
@@ -99,13 +107,22 @@ export function createInspector(opts: { onClose(): void; onFocus(workerId: strin
       el.style.setProperty("--accent", agentColor(w.agent));
       el.dataset.agent = w.agent;
     }
-    setText(agentEl, agentName(w.agent));
-    setText(projectEl, w.parentId ? w.role || "intern" : w.project);
+    const sleeping = waitingAgentName(w.workerId);
+    const multica = w.orchestration?.provider === "multica" || sleeping;
+    setText(agentEl, sleeping ? "Multica" : agentName(w.agent));
+    setText(projectEl, sleeping ?? (multica ? personName(w.workerId) : w.parentId ? w.role || "intern" : w.project));
     internChip.hidden = !w.parentId;
     const st = statusOf(w.status, w.category);
     dot.dataset.activity = st.activity;
-    setText(statusWord, st.word);
-    setText(statusWhat, w.status === "tool_start" && w.summary ? w.summary : "");
+    setText(statusWord, sleeping ? "Sleeping" : st.word);
+    setText(statusWhat, ["tool_start", "idle", "waiting"].includes(w.status) && w.summary ? w.summary : "");
+    const workflow = w.orchestration?.provider === "multica" ? w.orchestration : null;
+    const workflowLabel = workflow?.workflowName || (workflow?.workflowStatus === "todo" ? "To do" : workflow?.workflowStatus?.replace(/[_-]+/g, " ").replace(/^./, c => c.toUpperCase()));
+    workflowEl.hidden = !workflowLabel;
+    setText(workflowValue, workflowLabel ?? "");
+    const planReviewLabel = w.planReview ? PLAN_REVIEW_LABELS[w.planReview] : "";
+    planReviewEl.hidden = !planReviewLabel;
+    setText(planReviewValue, planReviewLabel);
     const cwd = w.cwd ? tidyPath(w.cwd) : undefined;
     const remote = isRemote(w.host) ? w.host : undefined;
     const hostKey = remote ? remote.id : "";
@@ -118,16 +135,21 @@ export function createInspector(opts: { onClose(): void; onFocus(workerId: strin
       setText(moodEl, w.mood);
     } else moodEl.hidden = true;
     meta([
-      ["project", w.parentId ? w.project : undefined],
+      ["project", multica || w.parentId ? w.project : undefined],
+      ["Multica agent", multica ? w.multicaAgentName ?? (!w.parentId ? w.role : undefined) : undefined],
       ["host", remote ? hostLabel(remote) : undefined],
       ["model", w.model],
-      ["role", w.role],
+      ["role", w.parentId || !multica ? w.role : undefined],
       ["room", w.placement === "office" ? "Office" : w.placement === "cloud" ? "Cloud" : undefined],
-      ["Orca role", w.orchestration?.role],
+      ["coordination", w.orchestration?.provider ?? (w.orchestration ? "Orca" : undefined)],
+      ["team role", w.orchestration?.role],
+      ["squad", w.orchestration?.provider === "multica" ? w.orchestration.teamId : undefined],
+      ["parent task", w.orchestration?.provider === "multica" ? w.orchestration.parentTaskId : undefined],
       ["run", w.orchestration?.runId ? truncateMiddle(w.orchestration.runId, 34) : undefined, w.orchestration?.runId],
       ["task", w.orchestration?.taskId ? truncateMiddle(w.orchestration.taskId, 34) : undefined, w.orchestration?.taskId],
       ["dispatch", w.orchestration?.dispatchId ? truncateMiddle(w.orchestration.dispatchId, 34) : undefined, w.orchestration?.dispatchId],
       ["issue", w.orchestration?.issue ? truncateMiddle(w.orchestration.issue, 34) : undefined, w.orchestration?.issue],
+      ["Multica issue", w.orchestration?.provider === "multica" ? w.orchestration.issueId : undefined],
       ["cwd", cwd ? truncateMiddle(cwd, 34) : undefined, cwd],
     ]);
     setText(calls, fmtCount(w.toolCalls));

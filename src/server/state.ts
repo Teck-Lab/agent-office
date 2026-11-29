@@ -19,10 +19,13 @@
  * minute, so a last transcript line read after its process exited doesn't
  * walk it back in.
  */
+import { cleanPlan } from '../shared/plan.ts';
 import { homedir } from "node:os";
+import {Meetings,cleanMeeting} from "../shared/meetings.ts";
 import { foldPrivate } from "../ingest/presence.ts";
 import {
-  cleanOrchestration, nativeFamilyIds,
+  cleanOrchestration, nativeFamilyIds, placementFor,
+  PLAN_REVIEW_STATES,
   GONE_MS,
   IDLE_MS,
   SUMMARY_MAX,
@@ -44,9 +47,9 @@ export const INTERN_GRACE_MS = 6_000;
 const AGENTS = new Set<AgentKind>(["omp", "claude", "commandcode", "codex", "opencode", "droid", "gemini", "qwen", "cursor"]);
 const HOSTS = new Set<HostKind>(["docker-sandbox", "local", "ssh", "daytona", "boat", "railway", "vercel"]);
 const KINDS = new Set<EventKind>([
-  "session_start", "prompt", "thinking", "tool_start", "tool_end", "reply", "waiting",
+  "session_start", "prompt", "thinking", "tool_start", "tool_end", "reply", "plan", "usage", "waiting",
   "test_fail", "test_pass", "error", "subagent_start", "subagent_end", "idle", "session_end",
-  "status", "shout", "celebrate", "flip",
+  "status", "shout", "celebrate", "flip", "meeting",
 ]);
 /** Sent by the agent itself (MCP): only for workers already in the office, and they leave the pose alone. */
 const SIGNALS = new Set<EventKind>(["status", "shout", "celebrate", "flip"]);
@@ -93,11 +96,13 @@ interface Worker {
   lastActive: number;
   /** Set by subagent_end: drop the intern from the map at this time. */
   removeAt?: number;
-  /** Its turn ended while interns worked: it needs its human once they are done. */
-  heldWait?: boolean;
+  /** Turn yielded to native helpers or Orca workers; Orca wakes its own coordinator. */
+  heldWait?: "interns" | "orca" | "team";
 }
 
 export class OfficeState {
+  private hostStates = new Map<string, import("../shared/events.ts").HostStatus>();
+  private readonly meetings = new Meetings();
   readonly demo: boolean;
   readonly startedAt: string;
   private readonly now: () => number;
@@ -143,6 +148,11 @@ export class OfficeState {
     }
     let w = this.workers.get(e.workerId);
 
+    if(e.kind === "meeting"){
+      if(!w || w.removeAt !== undefined || w.state.parentId || w.state.nativeKind!=="main" || e.nativeKind!=="main" || !e.host || !e.meeting)return null;
+      if(!this.meetings.apply(e.host.id,e.workerId,e.meeting,e.ts))return null;
+      return this.publish({...e,meetings:this.meetings.snapshot()});
+    }
     if (!w) {
       if (ENDINGS.has(e.kind) || SIGNALS.has(e.kind)) return null;
       const from = e.parentId || isPlaceholder(e.workerId) ? undefined : e.replaces ?? this.claim(e);
@@ -172,18 +182,47 @@ export class OfficeState {
     }
 
     if (e.kind === "session_end") return this.remove(w, e);
-    if (!e.parentId && e.kind !== "idle") w.heldWait = undefined;
-    if (!e.parentId && e.kind === "waiting" && this.busyInterns(w, now)) e = this.supervise(w, e.ts, now);
+    if (!e.parentId && e.kind !== "idle" && e.kind !== "usage" && e.kind !== "plan") w.heldWait = undefined;
+    if (!e.parentId && e.kind === "waiting" && !this.humanWait(e.summary) && (this.busyInterns(w, now) || this.busyOrcaWorkers(w, now))) e = this.supervise(w, e.ts, now);
     this.fold(w, e, now);
     const out = this.publish(e);
     // Interns that show up after their boss's turn ended turn the waiting into supervising.
     const boss = e.parentId ? this.workers.get(e.parentId) : undefined;
-    if (boss && boss.state.status === "waiting" && boss.removeAt === undefined && this.busyInterns(boss, now)) {
+    if (boss && boss.state.status === "waiting" && !this.humanWait(boss.state.summary) && boss.removeAt === undefined && this.busyInterns(boss, now)) {
       const held = this.supervise(boss, e.ts, now);
       this.fold(boss, held, now);
       this.publish(held);
     }
+    // Delegated workers are independent main sessions, not native interns.
+    for (const coordinator of this.workers.values()) {
+      if (coordinator.state.status === "waiting" && !this.humanWait(coordinator.state.summary) &&
+          coordinator.removeAt === undefined && this.busyOrcaWorkers(coordinator, now)) {
+        const held = this.supervise(coordinator, e.ts, now);
+        this.fold(coordinator, held, now); this.publish(held);
+      }
+    }
     return out;
+  }
+
+  private humanWait(summary?: string): boolean {
+    return /^(?:Awaiting approval|Awaiting input|Needs you)$/i.test(summary ?? "");
+  }
+
+  private busyOrcaWorkers(w: Worker, now: number): number {
+    const owner = w.state.orchestration;
+    if (w.state.parentId || !owner || !["coordinator", "leader"].includes(owner.role) || !owner.runId) return 0;
+    const dispatches = new Set<string>();
+    for (const c of this.workers.values()) {
+      const assignment = c.state.orchestration;
+      if (c.state.parentId || c.state.nativeKind !== "main" || c.removeAt !== undefined ||
+          !assignment || ["coordinator", "leader", "solo"].includes(assignment.role) ||
+          assignment.provider !== owner.provider || assignment.runId !== owner.runId ||
+          (owner.provider === "multica" ? !w.state.workspaceId || c.state.workspaceId !== w.state.workspaceId : c.state.host?.id !== w.state.host?.id) ||
+          !assignment.dispatchId || now - c.lastActive >= SUPERVISE_MS) continue;
+      // Presence and an accepted launch are not evidence of execution.
+      if (c.heldWait || ["thinking", "tool_start", "tool_end", "reply"].includes(c.state.status)) dispatches.add(assignment.dispatchId);
+    }
+    return dispatches.size;
   }
 
   /** Interns of this session that are still at work. */
@@ -197,7 +236,9 @@ export class OfficeState {
 
   /** The boss leans back and watches; the waiting is held until the interns are done. */
   private supervise(w: Worker, ts: string, now: number): RawEvent {
-    w.heldWait = true;
+    const workers = this.busyOrcaWorkers(w, now);
+    w.heldWait = workers ? (w.state.orchestration?.provider === "multica" ? "team" : "orca") : "interns";
+    if (workers) return { ...this.base(w, ts), kind: "idle", summary: "Awaiting " + workers + " " + (w.heldWait === "team" ? "squad member" : "Orca worker") + (workers === 1 ? "" : "s") };
     const n = this.busyInterns(w, now);
     return { ...this.base(w, ts), kind: "idle", summary: `supervising ${n} intern${n === 1 ? "" : "s"}` };
   }
@@ -338,11 +379,13 @@ export class OfficeState {
       }
       const quiet = now - w.lastActive;
       const ts = new Date(now).toISOString();
-      const supervising = !w.state.parentId && this.busyInterns(w, now) > 0;
+      const supervising = !w.state.parentId && (this.busyInterns(w, now) > 0 || this.busyOrcaWorkers(w, now) > 0);
       if (w.heldWait && !supervising) {
-        // The interns are done and nothing moved since: now it is the human's turn.
+        // Orca wakes its coordinator itself. Worker silence/completion never
+        // establishes that the human is required or that implementation passed.
+        const orca = w.heldWait === "orca";
         w.heldWait = undefined;
-        const e: RawEvent = { ...this.base(w, ts), kind: "waiting" };
+        const e: RawEvent = { ...this.base(w, ts), kind: orca ? "idle" : "waiting", ...(orca ? { summary: "Awaiting Orca wake-up" } : {}) };
         this.fold(w, e, now);
         this.publish(e);
         continue;
@@ -363,13 +406,38 @@ export class OfficeState {
     for (const id of ids) { const w = this.workers.get(id); if (w && w.removeAt === undefined) w.lastActive = this.now(); }
   }
 
+  /** Observer health is independent of worker execution; callers supply authenticated host identity. */
+  connection(host: import('../shared/events.ts').Host, online: boolean, workspaceId?: string): void {
+    if (this.hostStates.get(host.id)?.online === online) return;
+    if (!this.hostStates.has(host.id) && this.hostStates.size >= 1024) this.hostStates.delete(this.hostStates.keys().next().value!);
+    const previous = this.hostStates.get(host.id);
+    const hostStatus: import('../shared/events.ts').HostStatus = {host,online,status:online?'online':'offline',
+      ...(workspaceId ? {workspaceId} : previous?.workspaceId ? {workspaceId:previous.workspaceId} : {}),
+      ...(previous?.resources ? {resources:previous.resources} : {}),
+      ...(!online?{error:'Observer heartbeat timed out'}:{})};
+    this.hostStates.set(host.id,hostStatus);
+    this.publish({kind:'host_status',ts:new Date(this.now()).toISOString(),agent:'omp',workerId:'host:'+host.id,project:host.name,host,hostStatus});
+  }
+
+  resources(host: import('../shared/events.ts').Host, workspaceId: string | undefined,
+    resources: import('../shared/events.ts').HostResources): void {
+    const prior = this.hostStates.get(host.id);
+    if (!prior && this.hostStates.size >= 1024) this.hostStates.delete(this.hostStates.keys().next().value!);
+    const hostStatus: import('../shared/events.ts').HostStatus = {host,online:true,status:'online',
+      ...(workspaceId ? {workspaceId} : {}),resources};
+    this.hostStates.set(host.id,hostStatus);
+    this.publish({kind:'host_status',ts:new Date(this.now()).toISOString(),agent:'omp',workerId:'host:'+host.id,project:host.name,host,hostStatus});
+  }
+
   snapshot(): Snapshot {
     return {
       version: 1,
       startedAt: this.startedAt,
       demo: this.demo,
-      workers: [...this.workers.values()].map((w) => ({ ...w.state })),
+      workers: [...this.workers.values()].filter(w=>w.removeAt===undefined).map((w) => ({ ...w.state })),
+      meetings: this.meetings.snapshot(),
       recent: this.recent(),
+      ...(this.hostStates.size?{hosts:[...this.hostStates.values()]}:{}),
     };
   }
 
@@ -385,6 +453,8 @@ export class OfficeState {
   /** Empty the office (the demo starting over for a new viewer). Sequence numbers keep counting. */
   reset(): void {
     this.workers.clear();
+    this.hostStates.clear();
+    this.meetings.clear();
     this.ring.fill(undefined);
     this.ringHead = this.ringSize = 0;
   }
@@ -423,7 +493,7 @@ export class OfficeState {
         workerId: e.workerId,
         agent: e.agent,
         project: e.project,
-        status: e.kind,
+        status: e.kind === "plan" ? "idle" : e.kind === "usage" ? "thinking" : e.kind,
         lastTs: e.ts,
         toolCalls: 0,
         tokens: 0,
@@ -447,7 +517,9 @@ export class OfficeState {
 
   private merge(w: Worker, e: RawEvent): void {
     const s = w.state;
+    if(e.nativeKind && !s.nativeKind)s.nativeKind=e.nativeKind;
     if (e.host) s.host = e.host;
+    if (e.workspaceId) s.workspaceId = e.workspaceId;
     if (e.placement) s.placement = e.placement;
     if (e.orchestration !== undefined) {
       s.orchestration = e.orchestration;
@@ -459,12 +531,18 @@ export class OfficeState {
     if (e.project) s.project = e.project;
     if (e.cwd) s.cwd = e.cwd;
     if (e.model) s.model = e.model;
+    if (e.plan !== undefined) s.plan = e.plan;
+    if (e.planReview !== undefined) s.planReview = e.planReview;
     if (e.role) s.role = e.role;
+    if (e.multicaAgentName) s.multicaAgentName = e.multicaAgentName;
   }
 
   private fold(w: Worker, e: RawEvent, now: number): void {
     const s = w.state;
     this.merge(w, e);
+    if (e.tokenTotal !== undefined) s.tokens = Math.max(s.tokens, e.tokenTotal);
+    else if (e.tokens) s.tokens += e.tokens;
+    if (e.kind === "usage" || e.kind === "plan") { this.touch(w, e.ts, now); return; }
     s.status = e.kind;
     s.lastTs = e.ts;
     if (e.kind === "tool_start") {
@@ -487,7 +565,6 @@ export class OfficeState {
       s.summary = e.summary;
     }
     for (const k of ["tool", "category", "summary"] as const) if (s[k] === undefined) delete s[k];
-    if (e.tokens) s.tokens += e.tokens;
     if (e.kind === "subagent_end") w.removeAt = now + this.graceMs;
     else w.removeAt = undefined;
     if (e.kind !== "idle") this.touch(w, e.ts, now);
@@ -508,6 +585,8 @@ export class OfficeState {
       if (child.removeAt === undefined) this.publish({ ...this.base(child, e.ts), kind: "subagent_end" });
     }
     this.workers.delete(id);
+    this.meetings.remove(id);
+    e.meetings=this.meetings.snapshot();
     w.state.status = e.kind;
     w.state.lastTs = e.ts;
     return this.publish(e);
@@ -517,12 +596,16 @@ export class OfficeState {
     const s = w.state;
     const b: Omit<RawEvent, "kind"> = { ts, agent: s.agent, workerId: s.workerId, project: s.project };
     if (s.host) b.host = s.host;
+    if (s.workspaceId) b.workspaceId = s.workspaceId;
     if (s.placement) b.placement = s.placement;
     if (s.orchestration !== undefined) b.orchestration = s.orchestration;
+    if (s.plan !== undefined) b.plan = s.plan;
+    if (s.planReview !== undefined) b.planReview = s.planReview;
     if (s.parentId) b.parentId = s.parentId;
     if (s.cwd) b.cwd = s.cwd;
     if (s.model) b.model = s.model;
     if (s.role) b.role = s.role;
+    if (s.multicaAgentName) b.multicaAgentName = s.multicaAgentName;
     return b;
   }
 
@@ -560,10 +643,18 @@ export class OfficeState {
     };
     const host = cleanHost(raw.host);
     if (host) e.host = host;
+    if (raw.workspaceId) e.workspaceId = clean(raw.workspaceId, 120);
     if (raw.orchestration !== undefined) {
       e.orchestration = cleanOrchestration(raw.orchestration);
-      e.placement = e.orchestration?.role === "coordinator" ? "office" : "cloud";
+      // Legacy Orca sandbox producers used an unbound cloud default. A v2
+      // workspace-scoped producer defaults to Office until its role resolves.
+      e.placement = e.orchestration ? placementFor(e.orchestration) :
+        e.workspaceId ? "office" : host?.kind === "docker-sandbox" ? "cloud" : "office";
     }
+    if (raw.plan !== undefined) e.plan = cleanPlan(raw.plan);
+    if (raw.kind === 'plan' && raw.planReview !== undefined && PLAN_REVIEW_STATES.has(raw.planReview)) e.planReview = raw.planReview;
+    if(raw.nativeKind === "main" || raw.nativeKind === "sub")e.nativeKind=raw.nativeKind;
+    if(raw.kind === "meeting"){const command=cleanMeeting(raw.meeting);if(!command)return null;e.meeting=command;}
     const parentId = clean(raw.parentId, ID_MAX);
     if (parentId && parentId !== workerId) e.parentId = parentId;
     // Remote paths are shown as they are: "~" would be this machine's home.
@@ -580,8 +671,11 @@ export class OfficeState {
     if (typeof raw.tokens === "number" && Number.isFinite(raw.tokens) && raw.tokens > 0) {
       e.tokens = Math.min(Math.round(raw.tokens), 10_000_000);
     }
+    if (Number.isSafeInteger(raw.tokenTotal) && raw.tokenTotal! >= 0) e.tokenTotal = raw.tokenTotal;
     const role = clean(raw.role, 48);
     if (role) e.role = role;
+    const multicaAgentName = clean(raw.multicaAgentName, 64);
+    if (multicaAgentName && raw.agent === 'omp') e.multicaAgentName = multicaAgentName;
     if (raw.kind === "session_start") {
       const replaces = clean(raw.replaces, ID_MAX);
       if (replaces && replaces !== workerId) e.replaces = replaces;

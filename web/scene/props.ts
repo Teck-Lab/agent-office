@@ -15,6 +15,8 @@ import { MICRO, drawText } from "./font.ts";
 import { pixelLogo } from "./logos.ts";
 import { bitmap, rng, type Bitmap } from "./util.ts";
 import { DESK_W, SEAT_W } from "./layout.ts";
+import { furniture, standingFurniture } from "./depth-art.ts";
+import { ANGLED_CHAIR_SEAT_H, ANGLED_STOOL_SEAT_H } from "./isometric.ts";
 
 export type Screen =
   | "off" | "idle" | "thinking" | "read" | "edit" | "bash" | "search" | "web" | "agent"
@@ -380,8 +382,15 @@ export function chairBadge(g: G, cx: number, cy: number, agent: AgentKind) {
   g.drawImage(lg.c, cx - 3, cy - 7);
 }
 
-export function chair(g: G, cx: number, cy: number, key: ArtKey, empty: boolean) {
+export function chair(g: G, cx: number, cy: number, key: ArtKey, empty: boolean, angled = false) {
   const [main, acc] = art(key).chair;
+  if (angled) {
+    const model = furniture(g, { x: cx, y: cy });
+    model.box(cx - 6, cy - 5, 12, 10, 0, 1, C.slate2);
+    model.box(cx - 1, cy - 1, 2, 2, 1, ANGLED_CHAIR_SEAT_H - 3, C.slate3);
+    model.box(cx - 5, cy - 4, 10, 8, ANGLED_CHAIR_SEAT_H - 2, 2, main);
+    return;
+  }
   // base + wheels
   r(g, cx - 1, cy - 1, 2, 3, C.slate2);
   r(g, cx - 5, cy + 2, 10, 1, C.slate2);
@@ -402,8 +411,60 @@ export function chair(g: G, cx: number, cy: number, key: ArtKey, empty: boolean)
   r(g, cx - 7, by + 1, 1, 4, dk(main, 0.6)); r(g, cx + 6, by + 1, 1, 4, dk(main, 0.6));
 }
 
-export function stool(g: G, cx: number, cy: number, key: ArtKey) {
+/** Near half of the angled chair, drawn in front of the sitter. */
+export function angledChairBack(g: G, cx: number, cy: number, key: ArtKey, badge?: AgentKind) {
+  const [main, acc] = art(key).chair;
+  const model = furniture(g, { x: cx, y: cy });
+  const top = ANGLED_CHAIR_SEAT_H + 7;
+  model.box(cx - 6, cy + 4, 12, 2, ANGLED_CHAIR_SEAT_H - 3, 10, main);
+  model.box(cx - 5, cy + 5, 10, 1, top - 3, 1, acc);
+  if (badge) model.front(cx - 5, cy + 6, top - 3, g => chairBadge(g, 5, 6, badge));
+}
+
+/** Front-facing office chair: upright back, visible cushion and wheels below. */
+export function chairFront(g: G, cx: number, cy: number, key: ArtKey, empty: boolean) {
+  const [main, acc] = art(key).chair;
+  const edge = dk(main, 0.6);
+  // Keep the same ground plane and lighting as the rear-view office chair.
+  r(g, cx - 1, cy - 1, 2, 4, C.slate2);
+  r(g, cx - 5, cy + 2, 10, 1, C.slate2);
+  r(g, cx - 5, cy + 3, 1, 1, C.ink2); r(g, cx + 4, cy + 3, 1, 1, C.ink2); r(g, cx, cy + 3, 1, 1, C.ink2);
+  // The backrest rises behind the sitter; it is not a rotated rear-view sprite.
+  r(g, cx - 5, cy - 15, 10, 9, edge);
+  r(g, cx - 6, cy - 14, 12, 7, edge);
+  r(g, cx - 5, cy - 14, 10, 7, main);
+  r(g, cx - 4, cy - 14, 8, 1, lt(main, 0.2));
+  r(g, cx - 4, cy - 13, 8, 1, acc);
+  r(g, cx - 4, cy - 8, 8, 1, dk(main, 0.4));
+  // Seat projects toward the table, with an upholstered front lip.
+  r(g, cx - 5, cy - 5, 10, 5, edge);
+  if (empty) r(g, cx - 4, cy - 5, 8, 3, mix(main, C.slate3, 0.25));
+  r(g, cx - 4, cy - 2, 8, 1, main);
+  r(g, cx - 4, cy - 1, 8, 1, dk(main, 0.4));
+  // Upright arm supports and highlighted arm pads.
+  r(g, cx - 6, cy - 5, 1, 5, C.slate2); r(g, cx + 5, cy - 5, 1, 5, C.slate2);
+  r(g, cx - 7, cy - 6, 3, 2, edge); r(g, cx + 4, cy - 6, 3, 2, edge);
+  r(g, cx - 7, cy - 6, 3, 1, C.slate3); r(g, cx + 4, cy - 6, 3, 1, C.slate3);
+}
+
+/** Side-facing seat with upright legs and back, rather than rotated furniture. */
+export function chairSide(g:G,cx:number,cy:number,key:ArtKey,empty:boolean,dir:'left'|'right'){
+ const [main,acc]=art(key).chair,back=cx+(dir==='right'?-6:3);
+ r(g,cx-1,cy-2,2,5,C.slate2);r(g,cx-5,cy+2,10,1,C.slate2);
+ r(g,cx-5,cy+3,1,1,C.ink2);r(g,cx+4,cy+3,1,1,C.ink2);
+ r(g,back,cy-13,3,12,dk(main,.4));r(g,back,cy-13,3,1,acc);
+ r(g,cx-5,cy-4,10,3,main);if(empty)r(g,cx-4,cy-4,8,1,lt(main,.2));
+ r(g,cx-3,cy-7,6,1,C.slate3);
+}
+export function stool(g: G, cx: number, cy: number, key: ArtKey, angled = false) {
   const seat = art(key).stool;
+  if (angled) {
+    const model = furniture(g, { x: cx, y: cy });
+    model.box(cx - 4, cy - 3, 8, 6, 0, 1, C.slate2);
+    model.box(cx - 1, cy - 1, 2, 2, 1, ANGLED_STOOL_SEAT_H - 3, C.slate3);
+    model.box(cx - 4, cy - 4, 8, 8, ANGLED_STOOL_SEAT_H - 2, 2, seat);
+    return;
+  }
   r(g, cx - 1, cy - 2, 2, 4, C.slate2);
   r(g, cx - 3, cy + 2, 6, 1, C.slate2);
   r(g, cx - 4, cy - 4, 8, 2, seat);
@@ -833,9 +894,22 @@ export function box(g: G, x: number, y: number) {
 
 /* ------------------------------------------------- decor for empty floor */
 
-export function sofa(g: G, x: number, y: number, col: string) {
+export function sofa(g: G, x: number, y: number, col: string, angled = false) {
   // (x, y) = top-left, 48 x 20, seen from the front
   const d = dk(col, 0.3), l = lt(col, 0.18);
+  if (angled) {
+    const foot = y + 19;
+    const model = furniture(g, { x: x + 24, y: foot });
+    model.box(x, foot - 15, 48, 15, 2, 6, d);
+    model.box(x + 3, foot - 15, 42, 4, 8, 12, col);
+    model.box(x + 5, foot - 11, 18, 9, 8, 2, l);
+    model.box(x + 24, foot - 11, 19, 9, 8, 2, l);
+    model.box(x, foot - 14, 5, 14, 7, 7, col);
+    model.box(x + 43, foot - 14, 5, 14, 7, 7, col);
+    model.box(x + 9, foot - 11, 7, 4, 10, 3, C.gold3);
+    model.box(x + 34, foot - 10, 7, 4, 10, 3, C.terra4);
+    return;
+  }
   r(g, x + 1, y + 19, 46, 2, rgba(C.ink, 0.3));
   r(g, x + 4, y, 40, 9, d);
   r(g, x + 4, y, 40, 1, col);
@@ -851,7 +925,14 @@ export function sofa(g: G, x: number, y: number, col: string) {
   r(g, x + 34, y + 3, 7, 5, C.terra4); r(g, x + 34, y + 3, 7, 1, C.terra5);
 }
 
-export function coffeeTable(g: G, x: number, y: number) {
+export function coffeeTable(g: G, x: number, y: number, angled = false) {
+  if (angled) {
+    const model = furniture(g, { x: x + 14, y: y + 10 });
+    model.table(x, y - 3, 28, 15, 8, C.wood4, C.wood1, C.wood2);
+    model.box(x + 4, y + 1, 7, 4, 8, 1, C.blue4);
+    model.box(x + 20, y + 3, 3, 3, 8, 3, C.white);
+    return;
+  }
   r(g, x + 1, y + 9, 26, 2, rgba(C.ink, 0.3));
   r(g, x, y, 28, 6, C.wood4);
   r(g, x, y, 28, 1, C.wood6);
@@ -870,8 +951,23 @@ export function floorLamp(g: G, x: number, y: number) {
   r(g, x - 4, y - 31, 9, 1, C.gold4);
 }
 
-export function pingPong(g: G, x: number, y: number) {
+export function pingPong(g: G, x: number, y: number, angled = false) {
   // (x, y) = top-left, 64 x 34
+  if (angled) {
+    const model = furniture(g, { x: x + 32, y: y + 34 });
+    const court = y + 8;
+    model.table(x, court, 64, 28, 13, C.green2, C.slate2, C.green1);
+    model.deck(x, court, 13, g => {
+      r(g, 0, 1, 64, 1, C.white); r(g, 0, 26, 64, 1, C.white);
+      r(g, 0, 1, 1, 26, C.white); r(g, 63, 1, 1, 26, C.white);
+      r(g, 0, 13, 64, 1, C.green5);
+    });
+    model.box(x + 31, court - 1, 2, 30, 13, 4, C.slate4);
+    model.box(x + 9, court + 8, 5, 4, 13, 1, C.red2);
+    model.box(x + 49, court + 18, 5, 4, 13, 1, C.blue4);
+    model.box(x + 21, court + 9, 2, 2, 13, 2, C.white);
+    return;
+  }
   r(g, x + 2, y + 33, 60, 3, rgba(C.ink, 0.3));
   r(g, x + 3, y + 26, 2, 8, C.slate2); r(g, x + 59, y + 26, 2, 8, C.slate2);
   r(g, x, y, 64, 26, C.green2);
@@ -889,8 +985,13 @@ export function pingPong(g: G, x: number, y: number) {
   r(g, x + 22, y + 9, 2, 2, C.white);
 }
 
-export function arcade(g: G, x: number, y: number, screen: string) {
+export function arcade(g: G, x: number, y: number, screen: string, angled = false) {
   // (x, y) = top-left, 16 x 32
+  if (angled) {
+    standingFurniture(g, { x: x + 8, y: y + 32 }, x, y + 32, 16, 9, 32, C.plum2,
+      g => arcade(g, x, y, screen));
+    return;
+  }
   r(g, x + 1, y + 31, 15, 2, rgba(C.ink, 0.35));
   r(g, x, y, 16, 32, C.plum2);
   r(g, x, y, 16, 3, C.plum3);
@@ -905,8 +1006,14 @@ export function arcade(g: G, x: number, y: number, screen: string) {
   r(g, x + 5, y + 24, 6, 3, C.ink2); r(g, x + 7, y + 25, 2, 1, C.gold2);
 }
 
-export function beanBag(g: G, x: number, y: number, col: string) {
+export function beanBag(g: G, x: number, y: number, col: string, angled = false) {
   // (x, y) = top-left, 14 x 10
+  if (angled) {
+    const model = furniture(g, { x: x + 7, y: y + 10 });
+    model.box(x + 1, y + 2, 12, 9, 0, 4, col);
+    model.box(x + 3, y + 2, 8, 7, 4, 3, lt(col, 0.2));
+    return;
+  }
   r(g, x + 1, y + 9, 13, 2, rgba(C.ink, 0.3));
   r(g, x + 2, y, 10, 10, col);
   r(g, x, y + 3, 14, 6, col);
@@ -915,8 +1022,13 @@ export function beanBag(g: G, x: number, y: number, col: string) {
   r(g, x + 5, y + 4, 4, 2, dk(col, 0.15));
 }
 
-export function bookshelf(g: G, x: number, y: number, seed: number) {
+export function bookshelf(g: G, x: number, y: number, seed: number, angled = false) {
   // (x, y) = top-left, 32 x 30
+  if (angled) {
+    standingFurniture(g, { x: x + 16, y: y + 30 }, x, y + 30, 32, 7, 30, C.wood2,
+      g => bookshelf(g, x, y, seed));
+    return;
+  }
   const rr = rng(seed);
   r(g, x + 1, y + 29, 31, 2, rgba(C.ink, 0.3));
   r(g, x, y, 32, 30, C.wood2);
@@ -1020,7 +1132,14 @@ export function serverTower(g: G, x: number, y: number, t: number, col: string, 
 }
 
 /** Draws whatever prop sits on a pod's spare rug. (x, y) = bottom-left. */
-export function podProp(g: G, kind: string, x: number, y: number, seed: number, t: number, col: string, on: boolean) {
+export function podProp(g: G, kind: string, x: number, y: number, seed: number, t: number, col: string, on: boolean, angled = false) {
+  if (angled && kind !== "plant") {
+    const size = kind === "board" ? [22, 30, 3, C.slate4] : kind === "printer" ? [16, 19, 8, C.slate3] :
+      kind === "cooler" ? [10, 21, 7, C.slate5] : kind === "server" ? [12, 26, 10, C.sv1] : [12, 20, 8, C.slate3];
+    const [width, height, depth, color] = size as [number, number, number, string];
+    standingFurniture(g, { x, y }, x, y, width, depth, height, color, g => podProp(g, kind, x, y, seed, t, col, on));
+    return;
+  }
   switch (kind) {
     case "plant": plantSmall(g, x + 7, y); return;
     case "cabinet": filingCabinet(g, x, y); return;
@@ -1081,7 +1200,44 @@ export function beam(g: G, cx: number, footY: number, p: number, col: string, t:
 
 /* ------------------------------------------------------ floor decor bmps */
 
+/** Floor decorations must stay below every y-sorted character and piece of furniture. */
+export function decorFloor(g: G, kind: string, x: number, y: number, w: number) {
+  if (kind !== "lounge") return;
+  const cx = Math.round(w / 2);
+  roundRug(g, x + cx, y + 50, Math.min(46, cx - 2), 20, C.plum2, C.plum1);
+}
+
 const decorCache = new Map<string, Bitmap>();
+/** Each fixture has its own floor contact point, including pieces that share a rug. */
+export function decorPieces(kind: string, x: number, y: number, w: number, seed: number) {
+  const cx = x + Math.round(w / 2);
+  const piece = (fx: number, fy: number, width: number, draw: (g: G, angled?: boolean) => void) => ({
+    anchor: { x: fx, y: fy }, shade: { w: width, d: 9 }, draw,
+  });
+  switch (kind) {
+    case "lounge": return [
+      piece(cx, y + 37, 48, (g, angled) => sofa(g, cx - 24, y + 18, [C.blue3, C.green2, C.terra2][seed % 3], angled)),
+      piece(cx, y + 54, 28, (g, angled) => coffeeTable(g, cx - 14, y + 44, angled)),
+      piece(x + w - 4, y + 44, 8, g => floorLamp(g, x + w - 4, y + 44)),
+    ];
+    case "pingpong": return [piece(cx, y + 50, 64, (g, angled) => pingPong(g, cx - 32, y + 16, angled))];
+    case "arcade": return [
+      piece(cx - 10, y + 42, 16, (g, angled) => arcade(g, cx - 18, y + 10, C.blue2, angled)),
+      piece(cx + 10, y + 42, 16, (g, angled) => arcade(g, cx + 2, y + 10, C.green1, angled)),
+    ];
+    case "books": return [
+      piece(cx, y + 38, 32, (g, angled) => bookshelf(g, cx - 16, y + 8, seed, angled)),
+      piece(cx, y + 56, 8, g => plantSmall(g, cx, y + 56)),
+    ];
+    case "beanbags": return [
+      piece(cx - 10, y + 40, 14, (g, angled) => beanBag(g, cx - 17, y + 30, C.terra3, angled)),
+      piece(cx + 8, y + 46, 14, (g, angled) => beanBag(g, cx + 1, y + 36, C.gold2, angled)),
+    ];
+    case "plants": return [piece(cx, y + 52, 12, g => plantTall(g, cx, y + 52, seed))];
+    default: return [];
+  }
+}
+
 /** Lounge furniture for floor that no pod uses, cached as a bitmap. Origin = top-left of the box. */
 export function decorBitmap(kind: string, w: number, seed: number): { bm: Bitmap; oy: number } {
   const key = `${kind}|${w}|${seed % 21}`;
@@ -1091,46 +1247,19 @@ export function decorBitmap(kind: string, w: number, seed: number): { bm: Bitmap
     bm = bitmap(w + 8, H);
     const g = bm.g;
     g.translate(4, oy);
-    const cx = Math.round(w / 2);
-    switch (kind) {
-      case "lounge":
-        roundRug(g, cx, 40, Math.min(46, cx - 2), 20, C.plum2, C.plum1);
-        sofa(g, cx - 24, 18, [C.blue3, C.green2, C.terra2][seed % 3]);
-        coffeeTable(g, cx - 14, 44);
-        floorLamp(g, w - 4, 44);
-        break;
-      case "pingpong":
-        pingPong(g, cx - 32, 16);
-        break;
-      case "arcade":
-        arcade(g, cx - 18, 10, C.blue2);
-        arcade(g, cx + 2, 10, C.green1);
-        break;
-      case "books":
-        bookshelf(g, cx - 16, 8, seed);
-        plantSmall(g, cx, 56);
-        break;
-      case "beanbags":
-        beanBag(g, cx - 17, 30, C.terra3);
-        beanBag(g, cx + 1, 36, C.gold2);
-        break;
-      case "plants":
-        plantTall(g, cx, 52, seed);
-        break;
-    }
+    for (const piece of decorPieces(kind, 0, 0, w, seed)) piece.draw(g);
     decorCache.set(key, bm);
   }
   return { bm, oy };
 }
 
 /** A row of data-centre cabinets for the cloud wing's spare floor, LEDs live. (x, y) = top-left of the row band. */
-export function rackRow(g: G, x: number, y: number, w: number, t: number, seed: number) {
+export function rackRow(g: G, x: number, y: number, w: number, t: number, seed: number, angled = false) {
   const CW = 16, top = y + 18, h = 40;
   const n = Math.max(1, Math.floor((w + 2) / (CW + 2)));
   const x0 = x + Math.floor((w - (n * (CW + 2) - 2)) / 2);
-  floorShadow(g, x0 - 1, top + h - 1, n * (CW + 2), 4, 0.4);
-  for (let i = 0; i < n; i++) {
-    const cx = x0 + i * (CW + 2);
+  if (!angled) floorShadow(g, x0 - 1, top + h - 1, n * (CW + 2), 4, 0.4);
+  const paintCabinet = (g: G, i: number, cx: number) => {
     r(g, cx, top, CW, h, C.sv1);
     r(g, cx, top, CW, 2, C.sv4);
     r(g, cx + 1, top + 2, 1, h - 3, C.sv3);
@@ -1147,5 +1276,15 @@ export function rackRow(g: G, x: number, y: number, w: number, t: number, seed: 
       }
     }
     r(g, cx + CW - 5, top + h - 3, 2, 1, C.cyan3);
+  };
+  for (let i = 0; i < n; i++) {
+    const cx = x0 + i * (CW + 2);
+    if (angled) standingFurniture(g, { x: x + w / 2, y: top + h }, cx, top + h, CW, 12, h, C.sv1,
+      g => paintCabinet(g, i, cx));
+    else paintCabinet(g, i, cx);
   }
+}
+
+export function coffeeSteam(g:G,x:number,y:number,t:number){
+ for(let i=0;i<3;i++){const age=(t/180+i*4)%14;g.fillStyle=rgba(C.white,(1-age/14)*.35);g.fillRect(Math.round(x+14+Math.sin(age/3+i)*2),Math.round(y-12-age),1,2);}
 }

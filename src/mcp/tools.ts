@@ -54,11 +54,11 @@ export const TOOLS: ToolDef[] = [
     name: "office_peers",
     title: "Who else is working",
     description:
-      "See which other coding agents are working on this machine right now (Claude Code, Codex, Cursor, opencode, ... locally and in remote sandboxes): " +
+      "See which other coding agents are working in this office right now: " +
       "their project, what they are doing this second, their status line, the files they recently edited, and when they were last active. " +
       "Anyone in the same git repo as you is listed first with the files they touched. " +
       "Call it before editing files in a repo other agents may share, and before a big refactor, so you don't overwrite another agent's work. " +
-      "Read-only. Needs the office running on this machine (`npx theagentoffice`).",
+      "Read-only. The observer may be local or remotely hosted.",
     inputSchema: { type: "object", properties: {}, additionalProperties: false },
     annotations: { readOnlyHint: true, openWorldHint: false },
   },
@@ -155,6 +155,7 @@ export interface ToolContext {
   identity(): { agent?: AgentKind; client?: string };
   /** Port of the running office, or null. */
   findOffice(): Promise<number | null>;
+  officeUrl?(): string;
   fetchSnapshot(port: number): Promise<import("../shared/events.ts").Snapshot | null>;
 }
 
@@ -208,7 +209,7 @@ export function createHandlers(ctx: ToolContext): Record<string, (args: Record<s
       const snap = await ctx.fetchSnapshot(port);
       if (!snap) return { text: `The office on port ${port} didn't answer in time. Carry on; try again later if it matters.`, isError: true };
       const { agent } = ctx.identity();
-      const report = buildPeers(snap, { agent, cwd: ctx.cwd(), tool: "office_peers" }, { url: `http://127.0.0.1:${port}`, now: ctx.now() });
+      const report = buildPeers(snap, { agent, cwd: ctx.cwd(), tool: "office_peers" }, { url: ctx.officeUrl?.() || `http://127.0.0.1:${port}`, now: ctx.now() });
       return { text: report.text };
     },
 

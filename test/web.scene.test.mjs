@@ -28,15 +28,129 @@ async function load(...entries) {
 
 const {
   Layout, Camera, SEAT_W, MAX_BENCH, MAX_HOT, POD_H, DESK_W, DESK_DY, SEAT_DY, DESK_ROW, ROOM_MIN_W, ROOM_MIN_W_TALL,
-  internSummary, OfficeModel, ControlStore, Crew,
+  internSummary, OfficeModel, ControlStore, Crew, waitingAgentName,
+  projectFloor, unprojectFloor, projectWall, projectedRoom, FLOOR_DEPTH_SCALE, WALL_H,
+  furniturePoint, ANGLED_ACTOR_SCALE, angledPerson,
 } = await load(
   "web/scene/workers.ts",
   "web/scene/layout.ts",
   "web/scene/camera.ts",
+  "web/scene/isometric.ts",
+  "web/scene/depth-art.ts",
+  "web/scene/sprites.ts",
   "web/scene/util.ts",
   "web/ui/state.ts",
+  "web/ui/person-name.ts",
   "web/ui/control/store.ts",
 );
+
+test("furniture edges share the room diagonals and remain directly above their floor footprint", () => {
+  const anchor = { x: 18, y: WALL_H + 55 };
+  const [ax, ay] = projectFloor(anchor.x, anchor.y);
+  for (const [x, y, height] of [[0, 100, 0], [36, 100, 13], [0, 118, 13], [36, 118, 13]]) {
+    const [fx, fy] = furniturePoint(anchor, x, y, height);
+    const [gx, gy] = projectFloor(x, y);
+    assert.ok(Math.abs(ax + (fx - anchor.x) * ANGLED_ACTOR_SCALE - gx) < 1e-9);
+    assert.ok(Math.abs(ay + (fy - anchor.y) * ANGLED_ACTOR_SCALE - (gy - height)) < 1e-9);
+  }
+});
+
+test("the angled floor inverts exactly and meets the upright wall along the whole seam", () => {
+  const start = projectFloor(15, WALL_H);
+  const right = projectFloor(55, WALL_H);
+  const front = projectFloor(15, WALL_H + 40);
+  assert.deepEqual(start, projectWall(15, WALL_H));
+  assert.deepEqual(right, projectWall(55, WALL_H));
+  assert.ok(right[0] > start[0] && front[0] > start[0]);
+  assert.ok(right[1] < start[1] && front[1] > start[1]);
+  const degrees = Math.atan2((start[1] - right[1]) / FLOOR_DEPTH_SCALE, right[0] - start[0]) * 180 / Math.PI;
+  assert.ok(Math.abs(degrees - 22.5) < 1e-10);
+  const [x, y] = unprojectFloor(...projectFloor(-32, 183));
+  assert.ok(Math.abs(x + 32) < 1e-10 && Math.abs(y - 183) < 1e-10);
+  const bounds = projectedRoom({ x: -25, y: 0, w: 240, h: 300 });
+  for (const [px, py] of [projectWall(-25, 0), projectWall(215, 0), projectFloor(-25, 300), projectFloor(215, 300)]) {
+    assert.ok(px >= bounds.x && px <= bounds.x + bounds.w);
+    assert.ok(py >= bounds.y && py <= bounds.y + bounds.h);
+  }
+});
+
+test("angled occupants align to their seats and helpers walk out empty-handed", () => {
+  const previous = globalThis.document;
+  const noop = () => {};
+  const faces = [];
+  let path;
+  globalThis.document = {
+    createElement: () => ({
+      getContext: () => ({
+        setTransform: noop, beginPath: () => { path = []; }, closePath: noop,
+        moveTo: (...p) => path.push(p), lineTo: (...p) => path.push(p),
+        fill: () => faces.push(path),
+      }),
+    }),
+  };
+  try {
+    const scene = new Crew(() => 0);
+    const base = { agent: "omp", project: "Angled office", ts: new Date().toISOString() };
+    scene.apply({ ...base, kind: "session_start", workerId: "seated-main" });
+    scene.apply({ ...base, kind: "subagent_start", workerId: "seated-helper", parentId: "seated-main" });
+    scene.layout.update(0, 0);
+    for (const worker of scene.workers.values()) {
+      worker.walking = false;
+      worker.path = [];
+      worker.seated = true;
+      worker.stand = 0;
+      worker.act = "edit";
+      worker.show = null;
+      worker.x = worker.seat.x;
+      worker.y = worker.seat.y + 2;
+      const figure = scene.angledFigure(worker, 0);
+      assert.equal(figure.x, worker.seat.x);
+      assert.equal(figure.y, worker.seat.y);
+      assert.ok(finiteBounds(figure));
+      assert.ok(angledPerson(worker.look, "stand", "up", 0).bounds.top < figure.bounds.top);
+    }
+    const helper = scene.workers.get("seated-helper");
+    helper.walking = helper.leaving = helper.carrying = true;
+    helper.seated = false;
+    helper.dir = "left";
+    helper.walkDist = 0;
+    const beforeWalk = faces.length;
+    const walk = scene.angledFigure(helper, 0);
+    const generated = faces.slice(beforeWalk);
+    assert.equal(walk.image, angledPerson(helper.look, "walk", "left", 0).image);
+    assert.notEqual(walk.image, angledPerson(helper.look, "carry", "left", 0).image);
+    assert.equal(walk.y, helper.y);
+    assert.ok(finiteBounds(walk));
+    // Faces run in both ground directions, in addition to vertical edges.
+    const slopes = generated.map(([a, b]) => (b[1] - a[1]) / (b[0] - a[0]));
+    assert.ok(slopes.some(s => Number.isFinite(s) && s > 0));
+    assert.ok(slopes.some(s => Number.isFinite(s) && s < 0));
+  } finally {
+    globalThis.document = previous;
+  }
+});
+
+function finiteBounds(figure) {
+  const { left, top, right, bottom } = figure.bounds;
+  return [left, top, right, bottom].every(Number.isFinite) && right > left && bottom > top &&
+    left >= figure.left && right <= figure.left + figure.width &&
+    top >= figure.top && bottom <= figure.top + figure.height;
+}
+
+test("waiting figures get stable generated names for separate issues assigned to the same Multica agent", () => {
+  const scene = new Crew(() => 0);
+  const row = { workerId: "multica-wait:workspace:issue:agent", agent: "omp", project: "TECCL-11", multicaAgentName: "Columbo" };
+  const ts = new Date().toISOString();
+  scene.apply({ ...row, ts, kind: "session_start" });
+  const current = scene.workers.get(row.workerId);
+  const name = waitingAgentName(current.id);
+  assert.match(name, /^[A-Za-z]+ [A-Z]\. [A-Za-z]+$/);
+  assert.notEqual(name, row.multicaAgentName);
+  scene.load({ workers: [{ ...row, status: "idle", lastTs: ts, toolCalls: 0 }], recent: [] });
+  const reconnected = scene.workers.get(row.workerId);
+  assert.equal(waitingAgentName(reconnected.id), name);
+  assert.notEqual(waitingAgentName("multica-wait:workspace:other-issue:agent"), name);
+});
 
 /** A pod with one main worker and `n` interns, packed and settled. */
 function crew(n, mains = 1) {
@@ -124,6 +238,21 @@ const pod = (layout, project) => [...layout.blocks.values()].find((b) => b.proje
 const rowsOf = (b) => new Set(b.stations.map((s) => s.oy)).size;
 /** How big auto-fit can draw the room in a free area of this shape (relative units). */
 const scale = (layout, aspect) => { const r = layout.room(); return Math.min(aspect / (r.w + 20), 1 / (r.h + 20)); };
+
+test("the angled room adds width and depth and keeps lounge decor in the side alcove", () => {
+  const layout = office([["alpha", 1]], 1.6, false);
+  const classicWidth = layout.main.w;
+  const classicDepth = layout.main.h;
+  layout.setAngled(true);
+  settle(layout, 1.6, false);
+  assert.ok(layout.main.w > classicWidth);
+  assert.ok(layout.main.h > classicDepth);
+  assert.ok(layout.decor.length > 0);
+  const right = layout.main.x + layout.main.w;
+  assert.ok(layout.decor.every(prop => prop.x >= right - 184 && prop.x + prop.w <= right - 14));
+  assert.ok(layout.decor.some(prop => prop.x + prop.w === right - 14));
+  assert.ok(layout.seatOf("alpha-0"));
+});
 
 test("portrait: a pod too wide for the screen wraps its desks into balanced rows", () => {
   const layout = office(HIRES, PHONE, true);
@@ -271,6 +400,21 @@ test("OfficeEvent.replaces moves a worker, its history and its interns to the ne
   assert.ok(w.history.some((a) => a.summary === "Read a.ts"));
   assert.equal(m.get("sub1").parentId, "sess-1");
   assert.equal(m.workers.size, 2);
+});
+
+test("cumulative own usage updates inspector totals without changing pose, duplicating helpers or history",()=>{
+  const model=new OfficeModel();model.load({version:1,startedAt:'',demo:false,workers:[],recent:[]});
+  let seq=0;const emit=(workerId,kind,extra={})=>model.apply({seq:++seq,ts:new Date().toISOString(),agent:'omp',project:'test',workerId,kind,...extra});
+  emit('main','session_start');emit('main','waiting');emit('helper','subagent_start',{parentId:'main'});
+  const history=model.get('main').history.length;
+  emit('main','usage',{tokenTotal:20_000_000});emit('main','usage',{tokenTotal:20_000_000});emit('helper','usage',{parentId:'main',tokenTotal:350});
+  emit('main','usage',{tokenTotal:19_000_000});
+  assert.equal(model.get('main').tokens,20_000_000);assert.equal(model.get('main').status,'waiting');assert.equal(model.get('main').history.length,history);
+  assert.equal(model.get('helper').tokens,350);assert.equal(model.tokens,20_000_350);assert.equal(model.toolCalls,0);
+  emit('main','usage',{tokens:7});assert.equal(model.tokens,20_000_357);
+  assert.equal(model.get('main').tokens,20_000_007);
+  emit('main','session_end');emit('main','session_start');emit('main','usage',{tokenTotal:20_000_007});
+  assert.equal(model.get('main').tokens,20_000_007);assert.equal(model.tokens,20_000_357,'a resumed worker restores its own counter without adding the whole session again');
 });
 
 test("control store: sessions arrive by event and are found by their (renamed) worker", () => {
@@ -444,4 +588,72 @@ test("idle native descendants inherit a late Run and lose revoked ownership in l
   assert.equal(crew.workers.get("native").seat.block.zone,"cloud");
   crew.apply(event("deep",{kind:"subagent_start",parentId:"native"}));crew.apply(event("main",{kind:"session_end"}));
   assert.equal(crew.workers.get("deep").leaving,true);
+});
+
+
+test('a reusable OMP helper cancels its departure when a new turn starts before the animation ends',()=>{
+  let clock=0;const crew=new Crew(()=>clock),host={kind:'docker-sandbox',id:'reuse',name:'Sandbox'};
+  const base={seq:1,ts:new Date().toISOString(),agent:'omp',project:'Repo',host,placement:'cloud'};
+  crew.apply({...base,kind:'session_start',workerId:'main'});crew.apply({...base,kind:'subagent_start',workerId:'helper',parentId:'main'});
+  const first=crew.workers.get('helper');crew.apply({...base,kind:'subagent_end',workerId:'helper',parentId:'main'});assert.equal(first.leaving,true);
+  clock=100;crew.apply({...base,kind:'subagent_start',workerId:'helper',parentId:'main'});crew.apply({...base,kind:'thinking',workerId:'helper',parentId:'main'});
+  assert.equal(crew.workers.get('helper'),first);assert.equal(first.leaving,false);assert.equal(first.gone,false);assert.equal(first.parentId,'main');assert.equal(crew.workers.size,2);
+});
+
+test('Cloud members and helpers materialise beside their desks',()=>{
+  const scene=new Crew(()=>0),host={kind:'docker-sandbox',id:'arrival',name:'Sandbox'};
+  const base={seq:1,ts:new Date().toISOString(),agent:'omp',project:'Repo',host,placement:'cloud'};
+  scene.apply({...base,kind:'session_start',workerId:'member'});
+  scene.apply({...base,kind:'subagent_start',workerId:'helper',parentId:'member'});
+  for(const id of ['member','helper']){
+    const worker=scene.workers.get(id);
+    assert.equal(worker.seated,true,id);
+    assert.equal(worker.tp.out,false,id);
+    assert.equal(worker.toSeat,false,id);
+  }
+});
+
+test('a Cloud helper ending before the first frame still walks out',()=>{
+  let clock=0;const scene=new Crew(()=>clock),host={kind:'docker-sandbox',id:'fast',name:'Sandbox'};
+  const base={seq:1,ts:new Date().toISOString(),agent:'omp',project:'Repo',host,placement:'cloud'};
+  scene.apply({...base,kind:'session_start',workerId:'member'});
+  scene.apply({...base,kind:'subagent_start',workerId:'helper',parentId:'member'});
+  scene.apply({...base,kind:'subagent_end',workerId:'helper',parentId:'member'});
+  const helper=scene.workers.get('helper');
+  assert.ok(helper.leaveRoute.every(point=>Number.isFinite(point.x)&&Number.isFinite(point.y)));
+  clock=800;scene.update(16);
+  assert.equal(helper.walking,true);
+  for(let i=0;i<1000;i++){clock+=16;scene.update(16);}
+  assert.equal(scene.workers.has('helper'),false);
+  assert.equal(scene.workers.has('member'),true);
+});
+
+test('Office helpers walk out and Cloud members and helpers walk beyond the Cloud edge',()=>{
+  let clock=0;const scene=new Crew(()=>clock),host={kind:'docker-sandbox',id:'team',name:'Sandbox'};
+  const event=(kind,workerId,placement,parentId)=>({seq:1,ts:new Date().toISOString(),kind,workerId,parentId,agent:'omp',project:'Repo',host,placement});
+  scene.apply(event('session_start','leader','office'));
+  scene.apply(event('subagent_start','office-helper','office','leader'));
+  scene.apply(event('session_start','member','cloud'));
+  scene.apply(event('subagent_start','cloud-helper','cloud','member'));
+  for(let i=0;i<700;i++){clock+=16;scene.update(16);}
+  const wing=scene.layout.wing;
+  assert.ok(wing,'the delegated member has a Cloud wing');
+  scene.apply(event('subagent_end','office-helper','office','leader'));
+  scene.apply(event('session_end','member','cloud'));
+  for(const id of ['office-helper','member','cloud-helper']){
+    const worker=scene.workers.get(id);
+    assert.equal(worker.leaving,true,id);
+    assert.equal(worker.carrying,true,id);
+    assert.equal(worker.tp,null,`${id} stands before leaving`);
+  }
+  clock+=800;scene.update(16);
+  assert.equal(scene.workers.get('office-helper').walking,true);
+  for(const id of ['member','cloud-helper']){
+    const worker=scene.workers.get(id);
+    assert.equal(worker.walking,true,id);
+    assert.ok(worker.leaveRoute.at(-1).x>wing.x+wing.w,`${id} walks beyond the Cloud edge`);
+    assert.equal(worker.tp,null,`${id} leaves without teleporting`);
+  }
+  for(let i=0;i<1000;i++){clock+=16;scene.update(16);}
+  assert.deepEqual([...scene.workers.keys()],['leader'],'only the active leader remains');
 });

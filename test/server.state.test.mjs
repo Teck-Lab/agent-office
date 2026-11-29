@@ -276,7 +276,7 @@ test("subagent_end keeps the intern for a short grace, then removes it silently"
   state.ingest(ev({ workerId: "a1", parentId: "s1", kind: "subagent_start", role: "Plan" }));
   state.ingest(ev({ workerId: "a1", parentId: "s1", kind: "subagent_end" }));
   assert.equal(state.ingest(ev({ workerId: "a1", parentId: "s1", kind: "subagent_end" })), null, "duplicate end dropped");
-  assert.equal(state.snapshot().workers.find((w) => w.workerId === "a1").status, "subagent_end");
+  assert.equal(state.snapshot().workers.find((w) => w.workerId === "a1"), undefined, "reconnecting clients must not respawn an already-ended intern");
   const n = seen.length;
   advance(INTERN_GRACE_MS + 1);
   assert.equal(state.size, 1);
@@ -339,4 +339,48 @@ test("snapshot shape, and a throwing listener can't break the office", () => {
   ]);
   snap.workers[0].tokens = 999;
   assert.equal(state.snapshot().workers[0].tokens, 0, "snapshots are copies");
+});
+
+
+function orcaEvent(ev, workerId, role, runId = 'run_one', extra = {}) {
+  return ev({agent:'omp',workerId,nativeKind:'main',host:{id:'sbx_one',kind:'docker-sandbox',name:'Sandbox'},
+    orchestration:{role,runId,...(role==='coordinator'?{}:{taskId:'task_'+workerId,dispatchId:'ctx_'+workerId})},...extra});
+}
+
+test('Orca coordinator waits for its Run workers without needing the human, including late arrivals',()=>{
+  const {state,ev,seen,advance}=office();
+  const boss=extra=>orcaEvent(ev,'boss','coordinator','run_one',extra);
+  const worker=extra=>orcaEvent(ev,'worker','executor','run_one',extra);
+  state.ingest(boss({kind:'session_start'}));state.ingest(boss({kind:'waiting'}));
+  state.ingest(worker({kind:'tool_start',tool:'bash'}));
+  let b=state.snapshot().workers.find(w=>w.workerId==='boss');
+  assert.equal(b.status,'idle');assert.equal(b.summary,'Awaiting 1 Orca worker');
+  state.ingest(boss({kind:'waiting'}));
+  assert.equal(seen.at(-1).kind,'idle');
+  state.ingest(worker({kind:'waiting'}));advance(1000);
+  b=state.snapshot().workers.find(w=>w.workerId==='boss');
+  assert.equal(b.status,'idle');assert.equal(b.summary,'Awaiting Orca wake-up');
+  state.ingest(boss({kind:'thinking'}));advance(1000);
+  assert.equal(state.snapshot().workers.find(w=>w.workerId==='boss').status,'thinking');
+});
+
+test('Orca supervision is scoped to the exact Run and host, excluding helpers and other coordinators',()=>{
+  for(const other of [{runId:'run_two'}, {host:{id:'sbx_two',kind:'docker-sandbox',name:'Other'}}, {parentId:'other-parent'}, {role:'coordinator'}]){
+    const {state,ev}=office();
+    state.ingest(orcaEvent(ev,'boss','coordinator','run_one',{kind:'session_start'}));
+    state.ingest(orcaEvent(ev,'other',other.role??'executor',other.runId??'run_one',{kind:'tool_start',...(other.host?{host:other.host}:{}),...(other.parentId?{parentId:other.parentId}:{})}));
+    state.ingest(orcaEvent(ev,'boss','coordinator','run_one',{kind:'waiting'}));
+    assert.equal(state.snapshot().workers.find(w=>w.workerId==='boss').status,'waiting');
+  }
+});
+
+test('real approval requests remain needs-you while Orca workers or native interns are active',()=>{
+  const {state,ev,advance}=office();
+  const boss=extra=>orcaEvent(ev,'boss','coordinator','run_one',extra);
+  state.ingest(boss({kind:'session_start'}));
+  state.ingest(orcaEvent(ev,'worker','executor','run_one',{kind:'tool_start'}));
+  state.ingest(ev({workerId:'intern',parentId:'boss',kind:'subagent_start'}));
+  state.ingest(boss({kind:'waiting',summary:'Awaiting approval'}));
+  state.ingest(orcaEvent(ev,'worker','executor','run_one',{kind:'thinking'}));advance(1000);
+  assert.equal(state.snapshot().workers.find(w=>w.workerId==='boss').status,'waiting');
 });

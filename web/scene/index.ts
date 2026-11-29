@@ -10,6 +10,8 @@
  * reads as blank and people, desks and screens carry the glyphs.
  */
 import type { CreateOfficeScene, OfficeEvent, OfficeScene, RenderMode, Snapshot } from "../contract.ts";
+import {DEFAULT_VIEW,cleanView,viewHour,type ViewPreferences} from './presentation.ts';
+import {drawRelationships} from './view-effects.ts';
 import { C, rgba } from "./palette.ts";
 import { Crew, brandInk, type DrawCall } from "./workers.ts";
 import { Cat } from "./cat.ts";
@@ -24,16 +26,19 @@ import * as R from "./room.ts";
 import * as P from "./props.ts";
 import { DESK_W, POD_H, WALL_H, deskTop } from "./layout.ts";
 import { BRAND, HOST_BRAND } from "../../src/shared/events.ts";
-import { FONT, fit, textBitmap } from "./font.ts";
+import type { WorkflowCheck } from "../../src/shared/workflow.ts";
+import { FONT, MICRO, fit, textBitmap } from "./font.ts";
 import { drawMark } from "./logos.ts";
 import { bitmap, clamp, ctx2d, makeCanvas, type Bitmap } from "./util.ts";
+import { ANGLE_COS, ANGLE_SIN, ANGLED_ACTOR_SCALE, FLOOR_DEPTH_SCALE, FLOOR_THICKNESS, projectFloor, projectedRoom, unprojectFloor } from "./isometric.ts";
+import { groundShade, paintFace } from "./depth-art.ts";
 
 const VOID = "#0b0a13";
 /** Night is a cool indigo, so warm lamp pools and screen glow pop against it. */
 const NIGHT = "#0a0d2c";
 const NIGHT_K = 0.84;
 const WIN_TOP = 12;
-const WIN_H = WALL_H - 22 - 12;
+const WIN_H = WALL_H - 14 - 12;
 const MODE_MS = 700;
 /** A camera zoom rounded to whole device px per art px (crisp), once it is at least 1. */
 const whole = (z: number) => (z >= 1 ? Math.round(z) : z);
@@ -54,6 +59,8 @@ export interface OfficeSceneExtras extends OfficeScene {
 export const createOfficeScene: CreateOfficeScene = (mount: HTMLElement) => create(mount);
 
 export function create(mount: HTMLElement): OfficeSceneExtras {
+  let checks: WorkflowCheck[] = [];
+  let hasCiMonitor = false;
   const canvas = document.createElement("canvas");
   canvas.style.cssText = "position:absolute;inset:0;width:100%;height:100%;display:block;touch-action:none;outline:none;";
   /* Drags and pinches are the camera's, unless the page around the office
@@ -71,6 +78,7 @@ export function create(mount: HTMLElement): OfficeSceneExtras {
   const g = ctx2d(canvas, { alpha: false });
 
   let clock = 0;
+  let floorCode="ALL";
   const crew = new Crew(() => clock);
   const cat = new Cat();
   const sky = new Sky(7);
@@ -84,6 +92,8 @@ export function create(mount: HTMLElement): OfficeSceneExtras {
   let asciiAmt = 0;
   let modeT0 = -1e9;
   let crtOn = false;
+  let preferences:ViewPreferences={...DEFAULT_VIEW};
+  let snapPerspective = false;
   let hourOverride: number | null = null;
   let weather: "clear" | "rain" | null = null;
   let selectCb: ((id: string | null) => void) | null = null;
@@ -92,8 +102,10 @@ export function create(mount: HTMLElement): OfficeSceneExtras {
 
   // world buffers: the pixel office, and the clean one ASCII mode samples
   let layoutVersion = -1;
-  let room = crew.layout.room();
-  let plan = R.plan(crew.layout.main, crew.layout.wing, room);
+  let plan = R.plan(crew.layout.main, crew.layout.wing, crew.layout.room());
+  let fixtures = R.officeFixtures(plan, preferences.decor);
+  let room = plan.room;
+  let angledBounds = projectedRoom(room);
   let origin = { x: 0, y: 0 };
   let size = { w: 1, h: 1 };
   let world: Bitmap = bitmap(1, 1);
@@ -105,8 +117,10 @@ export function create(mount: HTMLElement): OfficeSceneExtras {
 
   function rebuild() {
     layoutVersion = crew.layout.version;
-    room = crew.layout.room();
-    plan = R.plan(crew.layout.main, crew.layout.wing, room);
+    plan = R.plan(crew.layout.main, crew.layout.wing, crew.layout.room());
+    fixtures = R.officeFixtures(plan, preferences.decor);
+    room = plan.room;
+    angledBounds = projectedRoom(room);
     origin = { x: room.x - plan.pad, y: room.y - plan.pad };
     const ns = { w: room.w + plan.pad * 2, h: room.h + plan.pad * 2 };
     if (ns.w !== size.w || ns.h !== size.h) {
@@ -117,7 +131,7 @@ export function create(mount: HTMLElement): OfficeSceneExtras {
       world = { c: wc, g: ctx2d(wc), w: size.w, h: size.h };
       worldAscii = null;
     }
-    staticLayer = R.build(plan, origin, size);
+    staticLayer = R.build(plan, origin, size, false, preferences.theme, preferences.decor, angled());
     staticAscii = null;
     crew.setElevatorX(plan.elevator.doorX);
     crew.fx.seedDust(plan.windows.filter((w) => w.x < crew.layout.main.x + crew.layout.main.w).map((w) => ({ x: w.x, y: WALL_H, w: w.w + 30, h: 46 })));
@@ -125,7 +139,8 @@ export function create(mount: HTMLElement): OfficeSceneExtras {
 
   /** x extent of the pods plus a margin, so auto-fit never crops a desk. */
   function podSpan(): { x0: number; x1: number } | undefined {
-    let x0 = Infinity, x1 = -Infinity;
+    // Keep the TV visible during portrait auto-fit.
+    let x0 = plan.main.x, x1 = plan.tv.x+plan.tv.w;
     for (const b of crew.layout.blocks.values()) { x0 = Math.min(x0, b.tx); x1 = Math.max(x1, b.tx + b.w); }
     return isFinite(x0) ? { x0: x0 - 26, x1: x1 + 26 } : undefined;
   }
@@ -206,11 +221,12 @@ export function create(mount: HTMLElement): OfficeSceneExtras {
       }
     }
     for (const d of crew.layout.decor) {
+      if(preferences.decor==='minimal'&&d.kind!=='racks')continue;
       if (d.kind === "lounge") L.push({ x: d.x + d.w - 4, y: d.y + 40, r: 40, cut: 0.5 * night, color: C.gold3, glow: 0.12 * night, flat: 0.6 });
       if (d.kind === "arcade") L.push({ x: d.x + d.w / 2, y: d.y + 34, r: 30, cut: 0.35 * night, color: C.plum3, glow: 0.16 * night, flat: 0.7 });
     }
     for (const w of crew.workers.values()) {
-      if (w.gone || w.leaving) continue;
+      if (w.gone || w.leaving || crew.unavailable(w)) continue;
       const scr = crew.screenOf(w, now);
       const glow = P.screenGlow(scr, w.agent);
       if (!glow) continue;
@@ -286,35 +302,46 @@ export function create(mount: HTMLElement): OfficeSceneExtras {
   function hourNow() {
     if (hourOverride != null) return hourOverride;
     const d = new Date();
-    return d.getHours() + d.getMinutes() / 60 + d.getSeconds() / 3600;
+    return viewHour(preferences,d);
   }
 
   /** The floor-level layer every frame: fibres, then each pod's rug and sign. */
-  function drawPods(wg: CanvasRenderingContext2D, now: number, asciiPass: boolean) {
+  function drawPods(wg: CanvasRenderingContext2D, now: number, asciiPass: boolean, isometric: boolean) {
     if (!asciiPass) {
       R.drawFibres(wg, plan, crew.layout.blocks.values(), now, (b) => crew.podBusy(b));
     }
     for (const b of crew.layout.blocks.values()) {
       if (b.alpha <= 0) continue;
-      const bm = R.podBitmap(b, asciiPass);
+      const bm = R.podBitmap(b, asciiPass, isometric);
       wg.globalAlpha = b.alpha;
       wg.drawImage(bm.c, Math.round(b.x) - R.POD_BM_PAD, Math.round(b.y) - R.POD_BM_PAD);
     }
     wg.globalAlpha = 1;
   }
 
-  function decorCalls(calls: DrawCall[], now: number) {
+  function decorCalls(calls: DrawCall[], now: number, isometric: boolean) {
     for (const d of crew.layout.decor) {
+      if(preferences.decor==='minimal'&&d.kind!=='racks')continue;
       if (d.kind === "racks") {
-        calls.push({ y: d.y + 58, fn: (g) => P.rackRow(g, d.x, d.y, d.w, now, d.seed) });
+        calls.push({ y: d.y + 58, anchor: { x: d.x + d.w / 2, y: d.y + 58 },
+          shade: { w: d.w, d: 11 }, fn: (g) => P.rackRow(g, d.x, d.y, d.w, now, d.seed, isometric) });
+        continue;
+      }
+      if (isometric) {
+        for (const piece of P.decorPieces(d.kind, d.x, d.y, d.w, d.seed)) {
+          calls.push({ y: piece.anchor.y, anchor: piece.anchor, shade: piece.shade, fn: g => piece.draw(g, true) });
+        }
         continue;
       }
       const { bm, oy } = P.decorBitmap(d.kind, d.w, d.seed);
-      calls.push({ y: d.y + 58, fn: (g) => g.drawImage(bm.c, d.x - 4, d.y - oy + 10) });
+      calls.push({ y: d.y + 58, anchor: { x: d.x + d.w / 2, y: d.y + 58 }, fn: (g) => g.drawImage(bm.c, d.x - 4, d.y - oy + 10) });
     }
   }
 
-  function renderWorld(now: number, asciiPass = false) {
+  const angled = () => mode === "pixel" && preferences.perspective === "isometric";
+  const project = (x: number, y: number): [number, number] => angled() ? projectFloor(x, y) : [x, y];
+  const toSceneScreen = (x: number, y: number): [number, number] => cam.toScreen(...project(x, y));
+  function renderWorld(now: number, asciiPass = false, isometric = false) {
     // ASCII is a night terminal: a dark sky keeps the windows sparse
     const st = skyAt(asciiPass ? 23 : hourNow());
     let buf = world;
@@ -332,28 +359,60 @@ export function create(mount: HTMLElement): OfficeSceneExtras {
     wg.globalCompositeOperation = "source-over";
     wg.clearRect(0, 0, size.w, size.h);
     wg.translate(-origin.x, -origin.y);
-    const pan = (cam.x - (room.x + room.w / 2)) * 1;
-    const rain = weather ? weather === "rain" : rainyToday();
-    // ASCII keeps its windows empty: a sampled skyline is just noise
-    if (!asciiPass) sky.draw(wg, plan.windows, room, WIN_TOP, WIN_H, st, now, pan, rain);
+    const pan = (isometric ? unprojectFloor(cam.x, cam.y)[0] : cam.x) - (room.x + room.w / 2);
+    const rain = weather ? weather === 'rain' : preferences.weather==='date'?rainyToday():preferences.weather==='rain';
+    if (!asciiPass) {
+      sky.draw(wg, plan.windows, room, WIN_TOP, WIN_H, st, preferences.motion ? now : 0, pan, rain,
+        preferences.season, preferences.ambience, isometric);
+    }
     if (asciiPass) {
       // only the outline plan: the ground stays blank in ASCII
       wg.drawImage(staticAscii!.c, origin.x, origin.y);
     } else {
       wg.drawImage(staticLayer.c, origin.x, origin.y);
-      const y1 = room.y + room.h;
-      wg.fillStyle = C.wood2; wg.fillRect(room.x, y1, room.w, 6);
-      wg.fillStyle = C.wood4; wg.fillRect(room.x, y1, room.w, 1);
-      wg.fillStyle = C.wood1; wg.fillRect(room.x, y1 + 4, room.w, 2);
-      wg.fillStyle = rgba(C.ink, 0.5); wg.fillRect(room.x + 3, y1 + 6, room.w - 6, 3);
-      wg.fillStyle = C.ink3; wg.fillRect(room.x - 2, 0, 2, y1 + 6); wg.fillRect(room.x + room.w, 0, 2, y1 + 6);
-      wg.fillStyle = C.ink3; wg.fillRect(room.x - 2, -3, room.w + 4, 3);
+      if (!isometric) {
+        const y1 = room.y + room.h;
+        wg.fillStyle = C.wood2; wg.fillRect(room.x, y1, room.w, 6);
+        wg.fillStyle = C.wood4; wg.fillRect(room.x, y1, room.w, 1);
+        wg.fillStyle = C.wood1; wg.fillRect(room.x, y1 + 4, room.w, 2);
+        wg.fillStyle = rgba(C.ink, 0.5); wg.fillRect(room.x + 3, y1 + 6, room.w - 6, 3);
+        wg.fillStyle = C.ink3; wg.fillRect(room.x - 2, 0, 2, y1 + 6); wg.fillRect(room.x + room.w, 0, 2, y1 + 6);
+        wg.fillStyle = C.ink3; wg.fillRect(room.x - 2, -3, room.w + 4, 3);
+      }
     }
-    R.drawLive(wg, plan, now, new Date(), crew.board, crew.activity(), asciiPass);
+    const activity = crew.activity();
+    R.drawLive(wg, plan, now, new Date(), crew.board, activity, asciiPass, null, isometric);
+    if (hasCiMonitor) {
+      const running = checks.filter(check => check.state === "running").length;
+      const failed = checks.filter(check => check.state === "failed").length;
+      const passed = checks.length - running - failed;
+      const x = room.x + 10, y = room.y + 8;
+      // Wall-mounted build monitor. The activity lights run independently of the desk sprites.
+      wg.fillStyle = C.ink;
+      wg.fillRect(x, y, 60, 23);
+      wg.fillStyle = "#33384d";
+      wg.fillRect(x + 1, y + 1, 58, 20);
+      wg.fillStyle = "#171c2d";
+      wg.fillRect(x + 4, y + 4, 52, 13);
+      const result = running ? `RUN ${running}` : failed ? `FAIL ${failed}` : passed ? `PASS ${passed}` : "IDLE";
+      const screen = textBitmap(MICRO(), `CI ${result}`, "#e0e7f4");
+      wg.drawImage(screen.c, x + 7, y + 7);
+      for (const [i, [total, on]] of [[running, "#78cbff"], [failed, "#f87879"], [passed, "#8cdf9f"]].entries()) {
+        const blink = i !== 0 || !preferences.motion || Math.floor(now / 350) % 2 === 0;
+        wg.fillStyle = total && blink ? String(on) : "#536079";
+        wg.fillRect(x + 8 + i * 8, y + 18, 4, 2);
+      }
+    }
+    const steam = preferences.ambience && preferences.motion;
+    if(!asciiPass && !isometric){
+      if(steam)P.coffeeSteam(wg,plan.coffee.x,plan.coffee.y,now);
+    }
     const el = plan.elevator;
     if (!asciiPass) {
       if (crew.elevator.open > 0.01) P.elevatorInside(wg, el.x, el.y);
       P.elevatorDoors(wg, el.x, el.y, crew.elevator.open, now, now - crew.elevator.ding < 1600 ? 1 : 0);
+      const floor=textBitmap(MICRO(),fit(MICRO(),floorCode,12),C.gold3);
+      wg.fillStyle=C.ink;wg.fillRect(el.x+11,el.y-P.ELEV_H-8,14,6);wg.drawImage(floor.c,el.x+12,el.y-P.ELEV_H-7);
     } else {
       const half = (P.ELEV_W - 4) / 2, gap = Math.round(crew.elevator.open * half);
       wg.fillStyle = C.slate4;
@@ -369,28 +428,100 @@ export function create(mount: HTMLElement): OfficeSceneExtras {
         if (st.sun < 0.3 && st.stars > 0.3) shaft(wg, w.x + 2, WALL_H, w.w - 4, 34, slant * 0.5, C.blue5, 0.035 * st.stars);
       }
     }
-    drawPods(wg, now, asciiPass);
+    if (!asciiPass && preferences.decor !== 'minimal') {
+      for (const d of crew.layout.decor) P.decorFloor(wg, d.kind, d.x, d.y, d.w);
+    }
+    drawPods(wg, now, asciiPass, isometric);
+    if(!asciiPass)drawRelationships(wg,crew);
     const calls: DrawCall[] = [];
     const over: DrawCall[] = [];
-    crew.draw(calls, over, now, asciiPass);
-    if (!asciiPass) decorCalls(calls, now);
-    if (!asciiPass) cat.draw(calls, now);
+    if (isometric) for (const fixture of fixtures) calls.push({
+      y: fixture.anchor.y, anchor: fixture.anchor, shade: fixture.shade, fn(g) {
+        fixture.draw(g, true);
+        fixture.motion?.(g, now, activity, steam);
+      },
+    });
+    crew.draw(calls, over, now, asciiPass, isometric);
+    if (!asciiPass) decorCalls(calls, now, isometric);
+    if (!asciiPass&&preferences.ambience) cat.draw(calls, preferences.motion?now:0);
     if (plan.uplink) {
       const u = plan.uplink;
-      calls.push({ y: u.y + 6, fn: (g) => R.drawUplink(g, plan, now, crew.activity()) });
+      calls.push({ y: u.y + 6, anchor: { x: u.x, y: u.y + 6 }, fn: (g) => R.drawUplink(g, plan, now, crew.activity()) });
     }
-    calls.sort((a, b) => a.y - b.y);
-    for (const c of calls) c.fn(wg);
+    if (!isometric) {
+      calls.sort((a, b) => a.y - b.y);
+      for (const c of calls) c.fn(wg);
+    }
     if (!asciiPass) {
       const lights = gatherLights(now, st.sun);
       const holes = plan.windows;
       lighting.apply(wg, origin, size, st.dark * NIGHT_K * (1 - sky.flash * 0.45), NIGHT, lights, holes, { x: room.x - 2, y: room.y - 3, w: room.w + 4, h: room.h + 12 });
       crew.fx.drawDust(wg, Math.max(st.sun * 0.9, 0.15));
     }
-    over.sort((a, b) => a.y - b.y);
-    for (const c of over) c.fn(wg);
-    crew.fx.draw(wg, now);
-    return st;
+    if (!isometric) {
+      over.sort((a, b) => a.y - b.y);
+      for (const c of over) c.fn(wg);
+    }
+    if(preferences.motion&&crew.liveFeed)crew.fx.draw(wg, now);
+    crew.handoffs.draw(wg,crew.workers,now,preferences.motion&&preferences.handoffs&&crew.liveFeed,w=>crew.unavailable(w));
+    if(!crew.liveFeed){const warning=textBitmap(FONT(),'LIVE FEED DISCONNECTED - LAST KNOWN STATE','#f2c879');wg.fillStyle='#171927';wg.fillRect(room.x,room.y+room.h-16,warning.w+12,14);wg.drawImage(warning.c,room.x+6,room.y+room.h-13);}
+    return { calls, over };
+  }
+
+  function blitIsometric(calls: DrawCall[], over: DrawCall[], shakeX: number, shakeY: number) {
+    g.setTransform(1, 0, 0, 1, 0, 0);
+    g.globalAlpha = 1;
+    g.globalCompositeOperation = "source-over";
+    g.drawImage(background().c, 0, 0);
+    g.imageSmoothingEnabled = false;
+    const z = cam.z;
+    const [cx, cy] = cam.toScreen(0, 0);
+    const dx = cx + shakeX, dy = cy + shakeY;
+    const split = WALL_H - origin.y;
+    const floorHeight = size.h - split;
+
+    // Give the two visible faces of the floor slab real vertical height.
+    for (const floor of [crew.layout.main, crew.layout.wing]) {
+      if (!floor) continue;
+      const bottom = floor.y + floor.h;
+      const front = projectFloor(floor.x + floor.w, bottom);
+      const corner = projectFloor(floor.x, bottom);
+      const side = projectFloor(floor.x, Math.max(WALL_H, floor.y));
+      for (const [from, to, color, edge] of [[front, corner, C.wood1, C.wood4], [corner, side, C.ink2, C.slate2]] as const) {
+        const face = (top: number, bottom: number, ink: string) => paintFace(g, ink, [
+          [dx + from[0] * z, dy + (from[1] + top) * z], [dx + to[0] * z, dy + (to[1] + top) * z],
+          [dx + to[0] * z, dy + (to[1] + bottom) * z], [dx + from[0] * z, dy + (from[1] + bottom) * z],
+        ]);
+        face(0, FLOOR_THICKNESS, color);
+        face(0, 2, edge);
+        face(FLOOR_THICKNESS - 4, FLOOR_THICKNESS, C.ink);
+      }
+    }
+    // Both surfaces share a seam at WALL_H. The floor has two angled
+    // axes, and the wall has one angled axis and an upright height axis.
+    const across = ANGLE_COS * z, cross = ANGLE_SIN * z;
+    const slope = -cross * FLOOR_DEPTH_SCALE, depthScale = across * FLOOR_DEPTH_SCALE;
+    g.setTransform(across, slope, cross, depthScale, dx - WALL_H * cross, dy - WALL_H * depthScale);
+    g.drawImage(world.c, 0, split, size.w, floorHeight, origin.x, WALL_H, size.w, floorHeight);
+    for (const call of calls) if (call.shade) groundShade(g, call.anchor.x, call.anchor.y, call.shade.w, call.shade.d, call.shade.alpha);
+    g.setTransform(across, slope, 0, z, dx, dy - WALL_H * z);
+    g.drawImage(world.c, 0, 0, size.w, split, origin.x, origin.y, size.w, split);
+
+    const depth = (call: DrawCall) => call.y >= 1e5 ? call.y : call.y * ANGLE_COS - call.anchor.x * ANGLE_SIN;
+    const draw = (batch: DrawCall[]) => {
+      batch.sort((a, b) => depth(a) - depth(b));
+      const scale = z * ANGLED_ACTOR_SCALE;
+      for (const call of batch) {
+        const { x, y } = call.anchor;
+        const [px, py] = projectFloor(x, y);
+        g.setTransform(scale, 0, 0, scale, Math.round(dx + px * z - x * scale), Math.round(dy + py * z - y * scale));
+        call.fn(g);
+      }
+    };
+    draw(calls);
+    draw(over);
+    g.setTransform(1, 0, 0, 1, 0, 0);
+    g.globalAlpha = 1;
   }
 
   function background() {
@@ -479,6 +610,7 @@ export function create(mount: HTMLElement): OfficeSceneExtras {
     crew.update(dtw);
     if (crew.layout.version !== layoutVersion) rebuild();
     crew.showFx(clock, (amt) => {
+      if(!preferences.motion)return;
       shake = Math.max(shake, amt);
       if (amt > 6) {
         cat.startle(clock);
@@ -488,7 +620,7 @@ export function create(mount: HTMLElement): OfficeSceneExtras {
     });
     // a side panel is open (inspector, session, settings): no punch-ins on other people's moments
     const panelOpen = !director && (cam.overlay.left > 0 || cam.overlay.right > 0 || cam.overlay.bottom > 0);
-    if (!cut && cam.mode === "auto" && !panelOpen && clock - lastCut > (director ? 5000 : 7000)) {
+    if (preferences.motion && !cut && cam.mode === "auto" && !panelOpen && clock - lastCut > (director ? 5000 : 7000)) {
       const c = nextCut();
       if (c) {
         cut = c;
@@ -499,7 +631,7 @@ export function create(mount: HTMLElement): OfficeSceneExtras {
     }
     if (cut && (cam.mode !== "auto" || panelOpen || clock > cut.until || !crew.workers.has(cut.id))) cut = null;
     bars = clamp(bars + (cut && director ? 1 : -1) * dt / 350, 0, 1);
-    cat.update(dt, clock, crew.layout.main, [...crew.layout.blocks.values()]);
+    if(preferences.ambience&&preferences.motion)cat.update(dt, clock, crew.layout.main, [...crew.layout.blocks.values()]);
     // camera
     if (clock - insetCheck > 1000) {
       insetCheck = clock;
@@ -507,35 +639,48 @@ export function create(mount: HTMLElement): OfficeSceneExtras {
       // moving the window to another screen changes DPR without a resize
       if (Math.min(window.devicePixelRatio || 1, MAX_DPR) !== lastDpr) resize();
     }
-    cam.bounds = room;
-    cam.minZ = Math.max(0.5, cam.fitZoom(room) * 0.8);
+    const isometric = angled();
+    const frameRoom = isometric ? angledBounds : room;
+    cam.bounds = frameRoom;
+    cam.minZ = Math.max(0.5, cam.fitZoom(frameRoom) * 0.8);
     if (cam.mode === "auto" && cut) {
       const w = crew.workers.get(cut.id)!;
-      const fitZ = cam.fitZoom(room);
+      const fitZ = cam.fitZoom(frameRoom);
       cam.tz = whole(clamp(fitZ * cut.zoom, fitZ, 12 * dpr));
-      cam.follow(w.seat.x, w.seat.deskY + 12);
+      cam.follow(...project(w.seat.x, w.seat.deskY + 12));
       // keep the room filling the frame: a worker by the wall shouldn't put the void in shot
       const hw = cam.vw / 2 / cam.tz, hh = cam.vh / 2 / cam.tz;
-      if (room.w > hw * 2) cam.tx = clamp(cam.tx, room.x + hw - 8, room.x + room.w - hw + 8);
-      if (room.h > hh * 2) cam.ty = clamp(cam.ty, room.y + hh - 8, room.y + room.h - hh + 8);
-    } else if (cam.mode === "auto") cam.fit(room, podSpan());
+      if (frameRoom.w > hw * 2) cam.tx = clamp(cam.tx, frameRoom.x + hw - 8, frameRoom.x + frameRoom.w - hw + 8);
+      if (frameRoom.h > hh * 2) cam.ty = clamp(cam.ty, frameRoom.y + hh - 8, frameRoom.y + frameRoom.h - hh + 8);
+    } else if (cam.mode === "auto") cam.fit(frameRoom, isometric ? undefined : podSpan());
     else if (cam.mode === "follow" && cam.followId) {
       const w = crew.workers.get(cam.followId);
-      if (w) cam.follow(w.x, w.y - 14);
+      if (w) {
+        const figure = isometric ? crew.angledFigure(w, clock) : null;
+        const [x, y] = project(figure?.x ?? w.x, figure?.y ?? w.y);
+        cam.follow(x, y + (figure ? figure.bounds.top / 2 : -14));
+      }
       else cam.reset();
+    }
+    if (snapPerspective) {
+      cam.x = cam.tx;
+      cam.y = cam.ty;
+      cam.z = cam.tz;
+      snapPerspective = false;
     }
     cam.update(dt);
     // mode transition
     const target = mode === "ascii" ? 1 : 0;
-    const tp = clamp((clock - modeT0) / MODE_MS, 0, 1);
+    const tp = preferences.perspective === "isometric" ? 1 : clamp((clock - modeT0) / MODE_MS, 0, 1);
     asciiAmt = target ? tp : 1 - tp;
     shake = Math.max(0, shake - dt * 0.03);
     const sAmt = shake * dpr;
     const shx = sAmt ? Math.round(Math.sin(clock * 0.09) * sAmt) : 0;
     const shy = sAmt ? Math.round(Math.cos(clock * 0.11) * sAmt * 0.7) : 0;
     if (asciiAmt < 0.999) {
-      renderWorld(clock);
-      blit(shx, shy);
+      const { calls, over } = renderWorld(clock, false, isometric);
+      if (isometric) blitIsometric(calls, over, shx, shy);
+      else blit(shx, shy);
     }
     const ta = performance.now();
     if (asciiAmt > 0.001) {
@@ -547,7 +692,8 @@ export function create(mount: HTMLElement): OfficeSceneExtras {
     asciiMs = asciiMs * 0.9 + (performance.now() - ta) * 0.1;
     if (tp < 1) glitch(tp);
     redPulse();
-    labelBoxes = drawLabels(g, crew, cam, { dpr, now: clock, ascii: asciiAmt > 0.5, tv: plan.tv });
+    labelBoxes = drawLabels(g, crew, cam, { dpr, now: clock, ascii: asciiAmt > 0.5, tv: plan.tv, plan:null,
+      ...(isometric ? { project: toSceneScreen } : {}) });
     letterbox();
     if (crtOn) crt.apply(g, canvas, dpr, clock);
     drawMs = drawMs * 0.9 + (performance.now() - t0) * 0.1;
@@ -682,6 +828,18 @@ export function create(mount: HTMLElement): OfficeSceneExtras {
   function pickAt(x: number, y: number): string | null {
     for (const b of labelBoxes) if (b.id && x >= b.x && x <= b.x + b.w && y >= b.y && y <= b.y + b.h) return b.id;
     const [wx, wy] = cam.toWorld(x, y);
+    if (angled()) {
+      let best: { id: string; depth: number } | undefined;
+      for (const w of crew.workers.values()) {
+        if (w.gone || w.alpha < 0.4) continue;
+        const { x, y, bounds } = crew.angledFigure(w, clock);
+        const [px, py] = projectFloor(x, y);
+        if (wx >= px + bounds.left - 1 && wx <= px + bounds.right + 1 &&
+            wy >= py + bounds.top - 1 && wy <= py + bounds.bottom + 1 &&
+            (!best || py > best.depth)) best = { id: w.id, depth: py };
+      }
+      return best?.id ?? null;
+    }
     return crew.hit(wx, wy);
   }
   function onWheel(e: WheelEvent) {
@@ -757,8 +915,7 @@ export function create(mount: HTMLElement): OfficeSceneExtras {
           lastTap = null;
         } else {
           const id = pickAt(p.x, p.y);
-          crew.selected = id;
-          selectCb?.(id);
+          crew.selected = id;selectCb?.(id);
           lastTap = { x: p.x, y: p.y, t };
         }
       }
@@ -787,8 +944,14 @@ export function create(mount: HTMLElement): OfficeSceneExtras {
   const scene: OfficeSceneExtras = {
     canvas,
     load(snapshot: Snapshot) {
+      checks = snapshot.ciChecks ?? [];
+      hasCiMonitor = snapshot.ciChecks !== undefined;
       crew.load(snapshot);
       if (crew.selected && !crew.workers.has(crew.selected)) crew.selected = null;
+    },
+    setChecks(next) {
+      checks = next;
+      hasCiMonitor = true;
     },
     apply(event: OfficeEvent) {
       const was = event.replaces;
@@ -803,9 +966,32 @@ export function create(mount: HTMLElement): OfficeSceneExtras {
       const tp = clamp((clock - modeT0) / MODE_MS, 0, 1);
       modeT0 = clock - (1 - tp) * MODE_MS;
       mode = m;
+      if (preferences.perspective === "isometric") {
+        crew.layout.setAngled(angled());
+        rebuild();
+        cam.reset();
+        snapPerspective = true;
+        labelBoxes = [];
+      }
     },
     getMode() {
       return mode;
+    },
+    setFloor(code,reset=false){floorCode=code;if(reset){cam.reset();crew.selected=null;crew.hovered=null;cut=null;}},
+    setConnection(state){crew.setConnection(state);},
+    setAppearance(p){
+      const next=cleanView(p),repaint=next.theme!==preferences.theme||next.decor!==preferences.decor||next.perspective!==preferences.perspective;
+      if (next.perspective !== preferences.perspective) {
+        cam.reset();
+        snapPerspective = true;
+        cut = null;
+        labelBoxes = [];
+      }
+      preferences=next;
+      crew.layout.setAngled(angled());
+      crew.setAppearance(next);
+      if(repaint)rebuild();
+      if(!next.motion){cut=null;shake=0;hitstop=0;}
     },
     setCrt(on: boolean) {
       crtOn = !!on;
@@ -830,7 +1016,7 @@ export function create(mount: HTMLElement): OfficeSceneExtras {
       cam.mode = "follow";
       cam.followId = id;
       // close enough to see the pod and its interns, not just one face
-      const fitZ = cam.fitZoom(room);
+      const fitZ = cam.fitZoom(angled() ? angledBounds : room);
       cam.tz = whole(clamp(Math.max(cam.tz, fitZ * 1.8), fitZ, 12 * dpr));
     },
     destroy() {
@@ -858,8 +1044,9 @@ export function create(mount: HTMLElement): OfficeSceneExtras {
     view(x: number, y: number, zoom: number, snap = true) {
       cam.mode = "manual";
       cam.followId = null;
-      cam.tx = x; cam.ty = y; cam.tz = zoom;
-      if (snap) { cam.x = x; cam.y = y; cam.z = zoom; }
+      [cam.tx, cam.ty] = project(x, y);
+      cam.tz = zoom;
+      if (snap) { cam.x = cam.tx; cam.y = cam.ty; cam.z = zoom; }
     },
     workerAt(id: string) {
       const w = crew.workers.get(id);

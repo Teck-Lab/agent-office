@@ -6,6 +6,10 @@
  * "$ npm test", capped at SUMMARY_MAX characters.
  */
 
+import type { OfficePlan } from './plan.ts';
+import type {MeetingCommand,OfficeMeeting} from './meetings.ts';
+import type { WorkflowCheck } from './workflow.ts';
+
 export type AgentKind =
   | "omp"
   | "claude"
@@ -28,20 +32,66 @@ export interface Host {
   name: string;
 }
 
-/** Logical Orca ownership is independent of the machine that executes the worker. */
+/** Logical ownership is independent of the machine that executes the worker. */
 export interface OrcaCoordination {
+  provider?: "orca";
   role: "coordinator" | "executor" | "planner" | "researcher" | "reviewer" | "publisher";
   runId?: string;
   taskId?: string;
   dispatchId?: string;
   issue?: string;
 }
+export interface MulticaCoordination {
+  provider: "multica";
+  role: "solo" | "leader" | "member";
+  /** A squad and issue scoped key, shared by related turns. */
+  runId?: string;
+  taskId: string;
+  teamId?: string;
+  parentTaskId?: string;
+  issueId?: string;
+  dispatchId?: string;
+  issue?: string;
+  workflowStatus?: string;
+  workflowName?: string;
+}
+export type Coordination = OrcaCoordination | MulticaCoordination;
 export type Placement = "office" | "cloud";
+/** An OMP plan mode or review observation, never an approval action by Office. */
+export type PlanReviewState = "none" | "planning" | "paused" | "awaiting" | "approved" | "auto_approved" | "revision_requested" | "dismissed";
+export const PLAN_REVIEW_STATES = new Set<PlanReviewState>(["none", "planning", "paused", "awaiting", "approved", "auto_approved", "revision_requested", "dismissed"]);
+export const PLAN_REVIEW_LABELS: Record<PlanReviewState, string> = {
+  none: "", planning: "Planning", paused: "Plan paused", awaiting: "Plan awaiting approval",
+  approved: "Plan approved", auto_approved: "OMP plan auto-approved", revision_requested: "Plan changes requested", dismissed: "Plan review dismissed",
+};
 const ORCA_ROLES = new Set(["coordinator","executor","planner","researcher","reviewer","publisher"]);
+const MULTICA_ROLES = new Set(["solo", "leader", "member"]);
 const ORCA_ID = /^[A-Za-z0-9][A-Za-z0-9:_.-]{0,119}$/;
-export function cleanOrchestration(value: unknown): OrcaCoordination | null {
+export function placementFor(ownership: Coordination | null | undefined): Placement {
+  return ownership && !["coordinator", "leader", "solo"].includes(ownership.role) ? "cloud" : "office";
+}
+export function cleanOrchestration(value: unknown): Coordination | null {
   if (!value || typeof value !== "object" || Array.isArray(value)) return null;
   const v = value as Record<string, unknown>;
+  if (v.provider === "multica") {
+    if (typeof v.role !== "string" || !MULTICA_ROLES.has(v.role) || typeof v.taskId !== "string" || !ORCA_ID.test(v.taskId)) return null;
+    const out: MulticaCoordination = { provider: "multica", role: v.role as MulticaCoordination["role"], taskId: v.taskId };
+    for (const key of ["runId", "teamId", "parentTaskId", "issueId", "dispatchId"] as const) {
+      if (v[key] !== undefined) {
+        if (typeof v[key] !== "string" || !ORCA_ID.test(v[key])) return null;
+        out[key] = v[key];
+      }
+    }
+    if (v.workflowStatus !== undefined) {
+      if (typeof v.workflowStatus !== "string" || !ORCA_ID.test(v.workflowStatus)) return null;
+      out.workflowStatus = v.workflowStatus;
+    }
+    if (v.workflowName !== undefined) {
+      if (typeof v.workflowName !== "string" || v.workflowName.length > 64 || /[\x00-\x1f\x7f]/.test(v.workflowName)) return null;
+      out.workflowName = v.workflowName;
+    }
+    return out;
+  }
   if (typeof v.role !== "string" || !ORCA_ROLES.has(v.role)) return null;
   const out: OrcaCoordination = { role: v.role as OrcaCoordination["role"] };
   for (const key of ["runId","taskId","dispatchId"] as const) {
@@ -83,12 +133,16 @@ export type ToolCategory =
   | "other";
 
 export type EventKind =
+  | "host_status"    // server-observed producer connection, never worker activity
   | "session_start"  // first sighting of a session (also sent on backfill)
   | "prompt"         // the human sent a message
   | "thinking"       // model is reasoning / generating
   | "tool_start"     // a tool call was issued
   | "tool_end"       // its result came back (isError set if it failed)
   | "reply"          // assistant text addressed to the human
+  | "meeting"        // explicit main-session meeting presentation
+  | "plan"           // native OMP goal/todo snapshot; preserves activity
+  | "usage"          // cumulative usage metadata; does not change the worker's pose
   | "waiting"        // turn finished, agent is waiting on the human
   | "test_fail"      // a test command exited non-zero  -> table flip
   | "test_pass"      // a test command passed           -> celebration
@@ -117,10 +171,18 @@ export interface OfficeEvent {
   project: string;
   /** Set for workers in a sandbox or on another machine. */
   host?: Host;
+  /** Server-owned source boundary for external observer snapshots. */
+  workspaceId?: string;
+  hostStatus?: HostStatus;
   /** Rendering placement; the real execution host is retained above. */
   placement?: Placement;
   /** null clears a previously bound assignment after revocation/rebinding. */
-  orchestration?: OrcaCoordination | null;
+  orchestration?: Coordination | null;
+  nativeKind?: "main" | "sub";
+  meeting?: MeetingCommand;
+  meetings?: OfficeMeeting[];
+  plan?: OfficePlan | null;
+  planReview?: PlanReviewState;
   /** Full cwd, shown only in the inspector. */
   cwd?: string;
   model?: string;
@@ -132,8 +194,12 @@ export interface OfficeEvent {
   isError?: boolean;
   /** Tokens this line reported (input + output), when the transcript has it. */
   tokens?: number;
+  /** Monotonic own-session token total. Replays/resumes take max rather than adding. */
+  tokenTotal?: number;
   /** Subagent role / description, e.g. "Explore", "general-purpose". */
   role?: string;
+  /** Original Multica agent label; Agent Office may show a run-specific human name. */
+  multicaAgentName?: string;
   /**
    * On session_start only: this worker takes over another one in place (same
    * desk, no walk out and back in). A hired agent ("ctl:<id>") or one seen
@@ -148,7 +214,11 @@ export interface Snapshot {
   startedAt: string;
   demo: boolean;
   workers: WorkerState[];
+  meetings?: OfficeMeeting[];
   recent: OfficeEvent[]; // last <= 200 events, oldest first
+  /** Multica issues still awaiting plan approval, independent of active agents. */
+  approvalNotices?: ApprovalNotice[];
+  ciChecks?: WorkflowCheck[];
   /** Remotes being watched and whether they answer (src/remote/index.ts hosts()). */
   hosts?: HostStatus[];
   /**
@@ -160,14 +230,34 @@ export interface Snapshot {
   control?: "enabled" | "locked" | "off";
 }
 
+export interface ApprovalNotice {
+  issueId: string;
+  identifier: string;
+  workspaceId: string;
+}
+
 export interface HostStatus {
   host: Host;
+  /** Multica workspace owning an externally reported sandbox. */
+  workspaceId?: string;
   /** false while it can't be reached: its pod dims. */
   online: boolean;
   /** "dormant": a quiet sandbox the office stopped polling so it can idle out and stop billing. */
   status: "connecting" | "online" | "offline" | "dormant";
   /** Short, already-safe reason while offline ("login expired", "timed out"). */
   error?: string;
+  resources?: HostResources;
+}
+
+export interface HostResources {
+  sampledAt: string;
+  /** CPU usage in cores over the preceding sample interval. */
+  cpuCores: number;
+  cpuLimitCores?: number;
+  memoryBytes: number;
+  memoryLimitBytes?: number;
+  diskUsedBytes: number;
+  diskTotalBytes: number;
 }
 
 export interface WorkerState {
@@ -176,15 +266,20 @@ export interface WorkerState {
   agent: AgentKind;
   project: string;
   host?: Host;
+  workspaceId?: string;
   /** Rendering placement; the real execution host is retained above. */
   placement?: Placement;
   /** null clears a previously bound assignment after revocation/rebinding. */
-  orchestration?: OrcaCoordination | null;
+  orchestration?: Coordination | null;
+  nativeKind?: "main" | "sub";
+  plan?: OfficePlan | null;
+  planReview?: PlanReviewState;
   /** Last status line / mood the agent set through MCP, if any. */
   mood?: string;
   cwd?: string;
   model?: string;
   role?: string;
+  multicaAgentName?: string;
   /** Last event kind and its tool, so a fresh client can pose the sprite. */
   status: EventKind;
   tool?: string;
