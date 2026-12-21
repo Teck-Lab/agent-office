@@ -161,11 +161,12 @@ test('panel-only package uses the Multica port and clears stale activity on erro
   const manifest = JSON.parse(readFileSync(join(dir, 'multica.plugin.json'), 'utf8'));
   assert.deepEqual(manifest.scopes, ['issues:read', 'net:hooks.example.com']);
   assert.deepEqual(manifest.contributes.hooks.map(h => h.key), ['live_status']);
-  assert.deepEqual(manifest.contributes.surfaces.map(s => s.type), ['issue_panel', 'sidebar_panel']);
+  // Multica 0.17 parses sidebar_panel but rejects it at installation.
+  assert.deepEqual(manifest.contributes.surfaces.map(s => s.type), ['issue_panel']);
   const { port1, port2 } = new MessageChannel();
   t.after(() => { port1.close(); port2.close(); });
   const node = () => ({
-    style: {}, children: [], textContent: '', setAttribute() {}, addEventListener() {},
+    style: {}, children: [], textContent: '', setAttribute() {}, addEventListener(name, fn) { this[name] = fn; },
     append(...items) { this.children.push(...items); },
     replaceChildren(...items) { this.children = items; },
   });
@@ -206,6 +207,20 @@ test('panel-only package uses the Multica port and clears stale activity on erro
   assert.equal((await receive()).kind, 'ui.resize');
   assert.match(text(root), /Awaiting helper work.*Quiet .*Using tool.*Running bash.*23 model replies.*Last activity 3m.*Last report \d+s ago/);
   assert.doesNotMatch(text(root), /Quiet .*Awaiting|stuck|Helper-1/i);
+  const scope = root.children[0];
+  scope.value = 'workspace';
+  scope.change();
+  const overview = await receive();
+  assert.deepEqual(overview.body, { trigger: 'ui' });
+  assert.doesNotMatch(text(root), /CacheTest-4/);
+  port2.postMessage({ id: overview.id, ok: true, data: { output: { workers: [], hosts: [] } } });
+  assert.equal((await receive()).kind, 'ui.resize');
+  scope.value = 'issue';
+  scope.change();
+  const scoped = await receive();
+  assert.deepEqual(scoped.body, { trigger: 'ui', issue_id: childId });
+  port2.postMessage({ id: scoped.id, ok: true, data: { output: { workers: [], hosts: [] } } });
+  assert.equal((await receive()).kind, 'ui.resize');
   const refresh = again();
   const retry = await receive();
   port2.postMessage({ id: retry.id, ok: false, error: 'sensitive error' });

@@ -133,7 +133,7 @@ export function createHookHandler({ secret, workspaceId, installationId, refresh
         if (issueId && !await verifyIssue({ ...message, issue_id: issueId })) return res.writeHead(403).end();
         const result = liveStatus(await snapshot(), issueId);
         if (!issueId) {
-          // The sidebar spans projects. Share checks only within this viewer's invocation.
+          // The workspace view spans projects. Share checks only within this viewer's invocation.
           const ids = [...new Set([...result.workers, ...result.finished].map(w => w.issueId).filter(Boolean))];
           const allowed = new Set();
           for (let i = 0; i < ids.length; i += 6) {

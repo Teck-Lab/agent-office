@@ -8,8 +8,7 @@
   "scopes": ["issues:read", "tasks:read", "net:agent-office.example.com"],
   "contributes": {
     "surfaces": [
-      { "key": "issue_status", "type": "issue_panel", "name": "Subagents", "entry": "ui/main.js", "platforms": ["web", "desktop"] },
-      { "key": "workspace_status", "type": "sidebar_panel", "name": "Agent activity", "entry": "ui/main.js", "platforms": ["web", "desktop"] }
+      { "key": "issue_status", "type": "issue_panel", "name": "Subagents", "entry": "ui/main.js", "platforms": ["web", "desktop"] }
     ],
     "hooks": [
       {

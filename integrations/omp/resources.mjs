@@ -4,7 +4,13 @@ import { resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const configPath = () => process.env.AGENT_OFFICE_CONFIG ?? '/home/agent/.config/agent-office/producer.json';
-const cgroup = '/sys/fs/cgroup';
+function sandboxCgroup(read) {
+  // Docker Sandboxes puts each exec in its own child cgroup. The parent
+  // accounts for all of this worker's execs, including its OMP processes.
+  const member = read('/proc/self/cgroup', 'utf8');
+  const match = /^0::(\/docker\/[a-f0-9]{64})\/sailor-exec-[a-f0-9]+$/m.exec(member);
+  return '/sys/fs/cgroup' + (match?.[1] ?? '');
+}
 const integer = value => {
   const n = Number(value);
   return Number.isSafeInteger(n) && n >= 0 ? n : undefined;
@@ -13,6 +19,7 @@ const integer = value => {
 export function sampleResources(previous, { read = readFileSync, statfs = statfsSync, now = Date.now,
   diskPath = '/home/agent/multica_workspaces' } = {}) {
   const at = now();
+  const cgroup = sandboxCgroup(read);
   const cpuStat = read(`${cgroup}/cpu.stat`, 'utf8');
   const usage = integer(cpuStat.match(/^usage_usec\s+(\d+)$/m)?.[1]);
   const memoryBytes = integer(read(`${cgroup}/memory.current`, 'utf8').trim());
