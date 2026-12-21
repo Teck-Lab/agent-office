@@ -2,7 +2,7 @@
 
 ## Subagents in Multica
 
-Open **Subagents** on an issue to see each agent and its nested OMP helpers. Select **Workspace** in that panel to see activity across issues you can access. Multica v0.17 supports issue panels and rejects sidebar panels at installation. Both views work without opening the animated Office and reuse the OMP extension, observer and signed `live_status` hook. You only need one installation.
+Open **Subagents** on an issue to see each agent and its nested OMP helpers. Select **Workspace** in that panel to see activity across issues you can access. Expand a row to see model, usage and timing details. Expanded rows stay open across refreshes. Multica v0.17 supplies the outer frame and border for every issue panel. Both views work without opening the animated Office and reuse the OMP extension, observer and signed `live_status` hook. You only need one installation.
 
 Both views refresh every 15 seconds. The bridge checks the viewer's issue access for both active and recently ended helpers, including in the workspace view. Each row shows the last reported state, model, running or last tool, tool calls, files edited and elapsed time. Model replies and tokens use the worker's own session usage records. Reusing a helper starts a new elapsed timer and resets the tool and file counts. File counts cover distinct targets reported by successful OMP edit and write tools. They exclude virtual URLs, shell changes and failed tools. Paths stay on the worker.
 
