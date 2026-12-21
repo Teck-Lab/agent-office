@@ -2,14 +2,14 @@
   "manifest_version": 1,
   "key": "dk.tecklab.agent-office",
   "name": "Agent Office",
-  "version": "1.1.0",
+  "version": "1.2.0",
   "description": "Shows live agent helpers and sandbox resources in Multica and workflow activity in Agent Office.",
   "author": { "name": "Teck Lab", "url": "https://github.com/Teck-Lab" },
   "scopes": ["issues:read", "tasks:read", "net:agent-office.example.com"],
   "contributes": {
     "surfaces": [
-      { "key": "issue_status", "type": "issue_panel", "name": "Agent Office", "entry": "ui/main.js", "platforms": ["web", "desktop"] },
-      { "key": "workspace_status", "type": "sidebar_panel", "name": "Agent Office", "entry": "ui/main.js", "platforms": ["web", "desktop"] }
+      { "key": "issue_status", "type": "issue_panel", "name": "Subagents", "entry": "ui/main.js", "platforms": ["web", "desktop"] },
+      { "key": "workspace_status", "type": "sidebar_panel", "name": "Agent activity", "entry": "ui/main.js", "platforms": ["web", "desktop"] }
     ],
     "hooks": [
       {

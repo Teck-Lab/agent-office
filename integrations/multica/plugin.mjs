@@ -11,8 +11,10 @@ const events = new Set(['issue.created', 'issue.updated', 'issue.status_changed'
 
 export function loadConfig(path) {
   const config = JSON.parse(readFileSync(path, 'utf8'));
-  if (!uuid.test(config.workspaceId) || !Array.isArray(config.projectIds) || !config.projectIds.length ||
-      !config.projectIds.every(id => uuid.test(id))) throw Error('Set a workspace ID and the project IDs to observe');
+  if (config.panelOnly !== undefined && typeof config.panelOnly !== 'boolean') throw Error('Invalid panelOnly option');
+  if (!uuid.test(config.workspaceId) || (!config.panelOnly && (!Array.isArray(config.projectIds) ||
+      !config.projectIds.length || !config.projectIds.every(id => uuid.test(id))))) throw Error('Set a workspace ID and the project IDs to observe');
+  if (config.panelOnly && config.recovery !== undefined) throw Error('Panel mode cannot schedule recovery');
   if (config.recovery !== undefined && (!Array.isArray(config.recovery) || config.recovery.some(row =>
     !config.projectIds.includes(row.projectId) || !uuid.test(row.assigneeId) || !uuid.test(row.agentId)))) throw Error('Invalid recovery target');
   const producer = JSON.parse(readFileSync(config.producerConfig, 'utf8'));
@@ -27,22 +29,45 @@ export function loadConfig(path) {
 
 export function liveStatus(snapshot, issueId) {
   const workers = Array.isArray(snapshot?.workers) ? snapshot.workers : [];
-  const selected = new Set(workers.filter(worker => worker.orchestration?.provider === 'multica' &&
-    (!issueId || worker.orchestration.issueId === issueId) && !worker.workerId?.startsWith('multica-wait:'))
-    .map(worker => worker.workerId));
-  for (let changed = true; changed;) {
-    changed = false;
-    for (const worker of workers) if (worker.parentId && selected.has(worker.parentId) && !selected.has(worker.workerId)) {
-      selected.add(worker.workerId);
-      changed = true;
-    }
+  const children = new Map(), selected = new Set(), rows = [];
+  const matches = w => w.orchestration?.provider === 'multica' &&
+    (!issueId || w.orchestration.issueId === issueId) && !w.workerId.startsWith('multica-wait:');
+  for (const w of workers) {
+    if (!w.parentId) continue;
+    if (!children.has(w.parentId)) children.set(w.parentId, []);
+    children.get(w.parentId).push(w);
   }
+  function project(w) {
+    const a = w.activity;
+    return {
+      id: w.workerId, parentId: w.parentId, agent: w.multicaAgentName ?? w.agent,
+      role: w.role, helperId: a?.helperId, model: w.model, status: w.status,
+      issueId: w.orchestration?.issueId, hostId: w.host?.id, lastTs: w.lastActivityAt ?? w.lastTs,
+      reportedAt: w.reportedAt, modelReplies: a?.modelReplies, runningTool: a?.runningTool,
+      startedAt: a?.startedAt, tokens: w.tokens, toolCalls: a?.toolCalls ?? w.toolCalls,
+      editedFiles: a?.editedFiles, lastTool: a?.lastTool ?? w.tool,
+      summary: ['Awaiting approval', 'Awaiting helper work', 'Awaiting continuation'].includes(w.summary)
+        ? w.summary : undefined,
+    };
+  }
+  // Follow the parent graph, never a conflicting issue or a different Multica run.
+  const stack = workers.filter(w => !w.parentId && matches(w)).reverse()
+    .map(w => ({ w, root: w, depth: 0 }));
+  while (stack.length) {
+    const { w, root, depth } = stack.pop();
+    if (selected.has(w.workerId)) continue;
+    if (w.orchestration && (!matches(w) || w.orchestration.issueId !== root.orchestration.issueId ||
+        w.orchestration.taskId !== root.orchestration.taskId)) continue;
+    selected.add(w.workerId);
+    rows.push({ ...project(w), issueId: root.orchestration.issueId, depth });
+    const nested = children.get(w.workerId) ?? [];
+    for (let i = nested.length - 1; i >= 0; i--) stack.push({ w: nested[i], root, depth: depth + 1 });
+  }
+  const finished = (snapshot.finishedHelpers ?? []).filter(w => w.parentId && matches(w) && !selected.has(w.workerId))
+    .sort((a, b) => Date.parse(b.lastTs) - Date.parse(a.lastTs)).slice(0, 20)
+    .map(w => ({ ...project(w), outcome: w.activity?.outcome ?? 'ended' }));
   return {
-    workers: workers.filter(worker => selected.has(worker.workerId)).map(worker => ({
-      id: worker.workerId, parentId: worker.parentId, agent: worker.multicaAgentName ?? worker.agent,
-      role: worker.role, model: worker.model, status: worker.status, summary: worker.summary,
-      issueId: worker.orchestration?.issueId, hostId: worker.host?.id, lastTs: worker.lastTs,
-    })),
+    workers: rows, finished,
     hosts: (snapshot.hosts ?? []).filter(row => row.host?.kind === 'docker-sandbox').map(row => ({
       id: row.host.id, name: row.host.name, online: row.online, resources: row.resources,
     })),
@@ -64,7 +89,7 @@ export async function verifyIssueAccess(message, send = fetch) {
   return response.ok;
 }
 
-export function createHookHandler({ secret, workspaceId, installationId, refresh, snapshot,
+export function createHookHandler({ secret, workspaceId, installationId, refresh, snapshot, panelOnly = false,
   verifyIssue = verifyIssueAccess, now = Date.now }) {
   if (!/^whsec_[0-9a-f]{64}$/i.test(secret)) throw Error('Set the Multica installation signing secret');
   if (!uuid.test(installationId)) throw Error('Set the Multica plugin installation ID');
@@ -95,6 +120,7 @@ export function createHookHandler({ secret, workspaceId, installationId, refresh
     const scheduled = message.hook_key === 'reconcile' && message.trigger === 'schedule';
     const event = message.hook_key === 'activity' && message.trigger === 'event' && events.has(message.event_type);
     const ui = message.hook_key === 'live_status' && message.trigger === 'ui';
+    if (panelOnly && !ui) return res.writeHead(403).end();
     if (!scheduled && !event && !ui) return res.writeHead(400).end();
     const delivery = scheduled ? message.delivery_id : message.invocation_id;
     if (!uuid.test(delivery)) return res.writeHead(400).end();
@@ -106,6 +132,18 @@ export function createHookHandler({ secret, workspaceId, installationId, refresh
       try {
         if (issueId && !await verifyIssue({ ...message, issue_id: issueId })) return res.writeHead(403).end();
         const result = liveStatus(await snapshot(), issueId);
+        if (!issueId) {
+          // The sidebar spans projects. Share checks only within this viewer's invocation.
+          const ids = [...new Set([...result.workers, ...result.finished].map(w => w.issueId).filter(Boolean))];
+          const allowed = new Set();
+          for (let i = 0; i < ids.length; i += 6) {
+            await Promise.all(ids.slice(i, i + 6).map(async id => {
+              if (await verifyIssue({ ...message, issue_id: id })) allowed.add(id);
+            }));
+          }
+          result.workers = result.workers.filter(w => allowed.has(w.issueId));
+          result.finished = result.finished.filter(w => allowed.has(w.issueId));
+        }
         return res.writeHead(200, { 'content-type': 'application/json', 'cache-control': 'no-store' }).end(JSON.stringify(result));
       } catch { return res.writeHead(503).end(); }
     }
@@ -167,12 +205,13 @@ async function main() {
   }
   const secret = process.env.MULTICA_SIGNING_SECRET;
   const handler = secret ? createHookHandler({ secret, workspaceId: config.workspaceId, installationId: config.installationId,
-    refresh, snapshot: () => readOfficeSnapshot(config) }) : null;
+    refresh, snapshot: () => readOfficeSnapshot(config), panelOnly: config.panelOnly === true }) : null;
+  if (config.panelOnly && !handler) throw Error('Panel mode needs a signed Multica UI hook');
   if (!handler && config.recovery?.length) throw Error('Recovery needs a signed Multica schedule hook');
-  const interval = setInterval(refresh, 30_000);
+  const interval = config.panelOnly ? undefined : setInterval(refresh, 30_000);
   const server = handler && createServer(handler);
   if (server) server.listen(config.port ?? 8787, config.host ?? '127.0.0.1');
-  refresh();
+  if (!config.panelOnly) refresh();
   function close() {
     closed = true;
     clearInterval(interval);

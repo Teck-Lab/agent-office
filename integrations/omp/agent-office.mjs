@@ -54,7 +54,9 @@ export function createOfficeReporter({ readConfig = () => JSON.parse(readFileSyn
     }
     if (['plan','usage','status','shout','celebrate','flip'].includes(event.kind)) {
       if (event.kind === 'status') currentStatus = event;
-      if (current?.workerId === event.workerId && event.tokenTotal !== undefined) current = { ...current, tokenTotal: event.tokenTotal };
+      if (current?.workerId === event.workerId && event.tokenTotal !== undefined) {
+        current = { ...current, tokenTotal: event.tokenTotal, activity: event.activity ?? current.activity };
+      }
     } else if (!['session_end','subagent_end'].includes(event.kind)) current = event;
     else if (current?.workerId === event.workerId) { current = undefined; currentStatus = undefined; currentPlan = undefined; }
     later();
@@ -88,7 +90,7 @@ export function createOfficeReporter({ readConfig = () => JSON.parse(readFileSyn
           const previous = current;
           publish({ ...previous, kind: previous.parentId ? 'subagent_start' : 'session_start' });
           publish(previous);
-          if (currentPlan?.workerId === previous.workerId) publish(currentPlan);
+          if (currentPlan?.workerId === previous.workerId) publish({ ...currentPlan, activity: previous.activity });
           if (currentStatus?.workerId === previous.workerId) publish({ ...previous, kind: 'status', summary: currentStatus.summary, tool: currentStatus.tool });
         }
       } catch { retry = Math.min(retry * 2, 10_000); }
@@ -110,6 +112,19 @@ export default function activate(pi, dependencies = {}) {
   let earlyEvents = [];
   let multicaTask, multicaPending = false, multicaLastAttempt = 0;
   let workflowPending = false, workflowLastAttempt = 0; const tools = new Map();
+  // Only counters and the tool name leave the worker. Never send paths or tool input.
+  const edited = new Set();
+  let activity, activitySession, outcome;
+  function recordTool(tool) {
+    if (activity) activity = { ...activity, lastTool: tool, toolCalls: activity.toolCalls + 1 };
+  }
+  function recordEdit(tool, details, failed) {
+    if (!activity || failed || !['write', 'edit'].includes(tool)) return;
+    const path = details?.resolvedPath ?? details?.path;
+    if (typeof path !== 'string' || !path || path.includes('://')) return;
+    edited.add(key(path));
+    activity = { ...activity, editedFiles: edited.size };
+  }
   const planYolo = dependencies.planYolo ?? process.argv.includes('--plan-yolo');
   const planYoloProposals = new Set();
   let planYoloCompleted = false;
@@ -146,6 +161,15 @@ export default function activate(pi, dependencies = {}) {
     const nextSession = ctx.sessionManager.getSessionId();
     const agent = ctx.agent ?? { kind: 'main', id: 'Main', name: 'main' };
     const helper = agent.kind === 'sub';
+    // Tool calls can start before Multica resolves the task identity.
+    if (!activity || activitySession !== nextSession) {
+      activitySession = nextSession;
+      edited.clear();
+      tools.clear();
+      outcome = undefined;
+      activity = { startedAt: new Date().toISOString(), toolCalls: 0, editedFiles: 0,
+        ...(helper ? { helperId: safe(agent.id, 64) } : {}) };
+    }
     if (!helper && process.env.MULTICA_TASK_ID && !multicaTask && Date.now() < identityDeadline) {
       resolveMultica(ctx);
       return false;
@@ -162,6 +186,7 @@ export default function activate(pi, dependencies = {}) {
     // their observer identities separate across concurrent processes.
     identity = { workerId: key(`${process.env.MULTICA_WORKSPACE_ID ?? ''}:${multicaTask?.coordination?.taskId ?? process.env.MULTICA_TASK_ID ?? ''}:${session}:${agent.id}`), ...(parent ? { parentId: parent.workerId } : {}),
       nativeKind: helper ? 'sub' : 'main',
+      activity: { ...activity, modelReplies: usage.replies(ctx), runningTool: tools.values().next().value?.data.tool },
       role: helper ? displayName(agent.name) : displayName(process.env.MULTICA_AGENT_NAME) ?? displayName(agent.name), model: safe(ctx.model?.id, 64),
       ...(multicaAgentName ? { multicaAgentName } : {}),
       orchestration, placement: orchestration && !['coordinator','leader','solo'].includes(orchestration.role) ? 'cloud' : 'office',
@@ -170,7 +195,7 @@ export default function activate(pi, dependencies = {}) {
     visible = true;
     const plan = readOfficePlan(ctx, liveGoal), nextKey = JSON.stringify(plan);
     if (started) {
-      tools.clear(); reporter.publish({ ...identity, kind: parent ? 'subagent_start' : 'session_start', plan });
+      reporter.publish({ ...identity, kind: parent ? 'subagent_start' : 'session_start', plan });
       if (planReview !== 'none') reporter.publish({ ...identity, kind: 'plan', planReview });
     }
     else if (nextKey !== planKey || ownershipChanged) reporter.publish({ ...identity, kind: 'plan', plan });
@@ -222,38 +247,62 @@ export default function activate(pi, dependencies = {}) {
     setPlanReview(['execute', 'compact', 'keep'].includes(choice) ? 'approved' :
       choice === 'refine' ? 'revision_requested' : 'dismissed', ctx);
   });
-  const wake = ctx => { if (retired) { retired = false; refresh(ctx); } };
+  const wake = ctx => { if (retired) { retired = false; activity = undefined; refresh(ctx); } };
   on('before_agent_start', (_e, ctx) => { wake(ctx); emit('prompt', ctx); });
   on('agent_start', (_e, ctx) => { wake(ctx); emit('thinking', ctx); });
-  on('tool_execution_start', (e, ctx) => {
+  // OMP 19.1+ emits execution events for Bash and call/result events for its
+  // nested tool commands. Observe names only, never shell text or MCP payloads.
+  function startTool(e, ctx) {
+    if (tools.has(e.toolCallId)) return;
     ensure(ctx);
-    if (planYolo && ctx.agent?.kind === 'main' && e.toolName === 'write' && e.args?.path === 'xd://propose')
+    const path = e.toolName === 'write' ? e.args?.path : undefined;
+    const route = typeof path === 'string' && path.startsWith('xd://') ? path.slice(5) : undefined;
+    const name = route && pi.getAllTools?.().some(t => t.name === route) ? route : e.toolName;
+    if (planYolo && ctx.agent?.kind === 'main' && (name === 'propose' || route === 'propose'))
       planYoloProposals.add(e.toolCallId);
-    let name=e.toolName;
-    const route=name==='write'&&typeof e.args?.path==='string'?/^xd:\/\/([A-Za-z0-9_.-]+(?:\/[A-Za-z0-9_.-]+)*)$/.exec(e.args.path):null;
-    // The virtual route is tool metadata. Never inspect or publish its JSON content.
-    if(route&&pi.getAllTools?.().some(t=>t.name===route[1]))name=route[1];
-    const tool = safe(name) ?? 'tool', messaging=name==='write'&&e.args?.path?.startsWith('agent://');
-    const data = { tool, category: messaging?'agent':isOfficeTool(name)?'mcp':category(tool), summary: messaging?'Messaging helper':`Executing ${tool}` };
-    tools.set(e.toolCallId, data); emit('tool_start', ctx, data);
-  });
-  on('tool_execution_end', (e, ctx) => {
-    const data = tools.get(e.toolCallId) ?? { tool: safe(e.toolName) ?? 'tool' };
-    tools.delete(e.toolCallId); emit('tool_end', ctx, { ...data, isError: e.isError === true });
-    if (planYoloProposals.delete(e.toolCallId) && e.isError === false && e.result?.details?.planExists === true) {
+    const tool = safe(name) ?? 'tool', messaging = path?.startsWith('agent://');
+    const data = { tool, category: messaging ? 'agent' : isOfficeTool(name) ? 'mcp' : category(tool),
+      summary: messaging ? 'Messaging helper' : `Executing ${tool}` };
+    recordTool(tool);
+    tools.set(e.toolCallId, { data, parent: e.parentToolCallId });
+    emit('tool_start', ctx, data);
+  }
+  function finishTool(id, ctx, result, isError) {
+    const active = tools.get(id);
+    if (!active) return;
+    tools.delete(id);
+    const { data } = active;
+    recordEdit(data.tool, result?.details, isError);
+    emit('tool_end', ctx, { ...data, isError: isError === true });
+    if (planYoloProposals.delete(id) && isError === false && result?.details?.planExists === true) {
       planYoloCompleted = true;
       setPlanReview('auto_approved', ctx);
     }
-    const signal = !e.isError ? officeSignalFromResult(data.tool, e.result) : null;
+    const signal = !isError ? officeSignalFromResult(data.tool, result) : null;
     if (signal) emit(signal.kind, ctx, {
       ...(signal.summary ? { summary: signal.summary } : {}), ...(signal.tool ? { tool: signal.tool } : {}) });
     if (!tools.size) emit('thinking', ctx);
+  }
+  on('tool_execution_start', startTool);
+  on('tool_call', (e, ctx) => {
+    if (e.parentToolCallId) startTool(e, ctx);
+  });
+  on('tool_result', (e, ctx) => {
+    if (e.parentToolCallId) finishTool(e.toolCallId, ctx, e, e.isError);
+  });
+  on('tool_execution_end', (e, ctx) => {
+    // A denied or interrupted command can lack its own result.
+    for (const [id, active] of tools) {
+      if (active.parent === e.toolCallId) finishTool(id, ctx, undefined, true);
+    }
+    finishTool(e.toolCallId, ctx, e.result, e.isError);
   });
   on('tool_approval_requested', (_e, ctx) => emit('waiting', ctx, { summary: 'Awaiting approval' }));
   on('tool_approval_resolved', (_e, ctx) => emit(tools.size ? 'thinking' : 'idle', ctx));
   on('agent_end', (e, ctx) => {
     if (ctx.agent?.kind === 'sub' && !e.willContinue && !e.awaitingAsyncWork) {
-      if (ensure(ctx)) reporter.publish({ ...identity, kind: identity.parentId ? 'subagent_end' : 'session_end' });
+      if (ensure(ctx)) reporter.publish({ ...identity, kind: identity.parentId ? 'subagent_end' : 'session_end',
+        activity: { ...identity.activity, outcome: outcome ?? 'ended' } });
       // Retire the seat, not the native helper. Only a real new turn revives
       // it; timer refreshes, late usage and plan events cannot resurrect it.
       retired = true; visible = false; ++startupGeneration;
@@ -267,6 +316,9 @@ export default function activate(pi, dependencies = {}) {
     ensure(ctx);
   });
   on('message_end', (e, ctx) => {
+    if (e.message?.role === 'assistant') {
+      outcome = ({ stop: 'completed', error: 'failed', aborted: 'cancelled' })[e.message.stopReason];
+    }
     // Tool results have been persisted by this point, including successful
     // todo changes. Failed calls/view reads cannot replace the canonical list.
     if (e.message?.role === 'toolResult' && ['todo','goal'].includes(e.message.toolName)) ensure(ctx);

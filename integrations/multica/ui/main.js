@@ -14,6 +14,7 @@ port.onmessage = ({ data }) => {
   const request = pending.get(data?.id);
   if (!request) return;
   pending.delete(data.id);
+  clearTimeout(request.timer);
   if (data.ok) request.resolve(data.data);
   else request.reject(Error(data.error ?? 'Multica request failed'));
 };
@@ -22,7 +23,11 @@ port.start();
 function call(method, path, body) {
   const id = `office-${++sequence}`;
   return new Promise((resolve, reject) => {
-    pending.set(id, { resolve, reject });
+    const timer = setTimeout(() => {
+      pending.delete(id);
+      reject(Error('Multica did not respond'));
+    }, 12_000);
+    pending.set(id, { resolve, reject, timer });
     port.postMessage({ id, kind: 'action', method, path, body });
   });
 }
@@ -34,58 +39,121 @@ function bytes(value) {
   const gib = value / 1073741824;
   return `${gib >= 10 ? gib.toFixed(0) : gib.toFixed(1)} GiB`;
 }
-function row(parent, title, detail) {
-  const item = document.createElement('div');
-  item.style.cssText = 'padding:8px 10px;border:1px solid var(--border);border-radius:var(--radius-card,8px);display:grid;gap:3px';
-  const strong = document.createElement('strong');
-  strong.textContent = title;
-  const small = document.createElement('span');
-  small.style.color = 'var(--muted-foreground)';
-  small.textContent = detail;
-  item.append(strong, small);
-  parent.append(item);
+function duration(ms) {
+  const s = Math.max(0, Math.floor(ms / 1000));
+  if (s < 60) return `${s}s`;
+  if (s < 3600) return `${Math.floor(s / 60)}m ${s % 60}s`;
+  return `${Math.floor(s / 3600)}h ${Math.floor(s / 60) % 60}m`;
+}
+function element(tag, text, style) {
+  const node = document.createElement(tag);
+  if (text) node.textContent = text;
+  if (style) node.style.cssText = style;
+  return node;
+}
+const muted = 'color:var(--muted-foreground,inherit);font-size:12px;line-height:1.55';
+const rule = '1px solid var(--border,#8884)';
+const root = document.getElementById('root');
+root.style.cssText = 'padding:10px 12px;display:grid;gap:8px;color:var(--foreground);font:13px/1.45 var(--font-ui,system-ui);overflow-wrap:anywhere;font-variant-numeric:tabular-nums';
+const heading = element('strong');
+const workers = element('div');
+const status = element('div', 'Connecting to Multica…', muted);
+status.setAttribute('role', 'status');
+function disclosure(title) {
+  const box = element('details');
+  const label = element('summary', title, 'cursor:pointer;font-weight:600');
+  const rows = element('div');
+  box.append(label, rows);
+  box.addEventListener('toggle', resize);
+  return { box, label, rows };
+}
+const history = disclosure('Recently ended');
+const hosts = disclosure('Sandbox resources');
+history.box.hidden = hosts.box.hidden = true;
+root.append(heading, workers, history.box, hosts.box, status);
+
+const labels = {
+  tool_start: 'Using tool', tool_end: 'Working', thinking: 'Thinking', prompt: 'Starting',
+  waiting: 'Waiting', idle: 'Idle', error: 'Error', completed: 'Completed', failed: 'Failed',
+  cancelled: 'Cancelled', ended: 'Ended', test_fail: 'Test failed', test_pass: 'Test passed',
+};
+function agentRow(w, now) {
+  const age = now - Date.parse(w.lastTs);
+  const reportAge = now - Date.parse(w.reportedAt);
+  const elapsed = (w.outcome ? Date.parse(w.lastTs) : now) - Date.parse(w.startedAt);
+  const label = w.parentId ? w.helperId || w.role || 'Subagent' : w.agent;
+  const depth = Math.min(w.depth ?? (w.parentId && !w.outcome ? 1 : 0), 4);
+  const item = element('div', '', `padding:8px 0;border-top:${rule};` +
+    (depth ? `margin-left:${depth * 12}px;border-left:${rule};padding-left:10px` : ''));
+  const line = element('div', '', 'display:flex;gap:4px 10px;justify-content:space-between;align-items:baseline;flex-wrap:wrap');
+  const state = w.outcome || w.status;
+  const waiting = !w.outcome && w.summary?.startsWith('Awaiting ');
+  const quiet = !w.outcome && !waiting && age >= 120_000;
+  const runningTool = !w.outcome && (w.runningTool || (state === 'tool_start' && w.lastTool));
+  const stateLabel = waiting ? w.summary : runningTool ? 'Using tool' : labels[state] ?? 'Working';
+  const warning = ['failed', 'error', 'test_fail'].includes(state);
+  const dot = element('span', '●', 'font-size:10px;color:' + (warning ? 'var(--destructive,#cf4955)' :
+    w.outcome || state === 'idle' ? 'currentColor' : quiet || state === 'waiting' ? '#b88419' : '#209b82'));
+  dot.setAttribute('aria-hidden', 'true');
+  const badge = element('span', '', muted);
+  badge.append(dot, ' ' + (quiet ? 'Quiet · ' : '') + stateLabel);
+  line.append(element('strong', label), badge);
+  item.append(line);
+  const context = [w.outcome && w.agent, w.parentId && w.role !== label && w.role, w.model].filter(Boolean);
+  if (context.length) item.append(element('div', context.join(' · '), muted));
+  const tools = [runningTool && !waiting ? 'Running ' + runningTool : w.lastTool && 'Last tool ' + w.lastTool,
+    Number.isInteger(w.toolCalls) && `${w.toolCalls} tool call${w.toolCalls === 1 ? '' : 's'}`,
+    Number.isInteger(w.editedFiles) && `${w.editedFiles} file${w.editedFiles === 1 ? '' : 's'} edited`,
+    Number.isInteger(w.modelReplies) && `${w.modelReplies} model ${w.modelReplies === 1 ? 'reply' : 'replies'}`,
+    Number.isInteger(w.tokens) && `${w.tokens.toLocaleString()} tokens`].filter(Boolean);
+  if (tools.length) item.append(element('div', tools.join(' · '), muted));
+  const timing = [Number.isFinite(elapsed) && duration(elapsed) + (w.outcome ? ' total' : ' elapsed'),
+    Number.isFinite(age) && (w.outcome ? 'Ended ' : 'Last activity ') + duration(age) + ' ago',
+    !w.outcome && Number.isFinite(reportAge) && 'Last report ' + duration(reportAge) + ' ago'].filter(Boolean);
+  if (timing.length) item.append(element('div', timing.join(' · '), muted));
   return item;
 }
 
-const root = document.getElementById('root');
-root.style.cssText = 'padding:12px 14px;display:grid;gap:10px;background:var(--background);color:var(--foreground);font:var(--text-body) var(--font-ui)';
-const heading = document.createElement('strong');
-const workers = document.createElement('div');
-const hosts = document.createElement('div');
-const status = document.createElement('small');
-workers.style.cssText = hosts.style.cssText = 'display:grid;gap:6px';
-status.style.color = 'var(--muted-foreground)';
-root.append(heading, workers, hosts, status);
-
 async function refresh() {
   try {
-    const result = await call('POST', '/hooks/live_status', issueId ? { issue_id: issueId } : {});
+    if (issueId === undefined) {
+      const context = await call('GET', '/context');
+      if (!context?.workspace?.id || (context.issue && !context.issue.id)) throw Error('Missing Multica context');
+      issueId = context.issue?.id ?? null;
+    }
+    const result = await call('POST', '/hooks/live_status', { trigger: 'ui', ...(issueId ? { issue_id: issueId } : {}) });
     const data = result?.output ?? result;
     if (!Array.isArray(data?.workers) || !Array.isArray(data?.hosts)) throw Error(result?.error ?? 'Invalid live status');
-    workers.replaceChildren();
-    hosts.replaceChildren();
-    heading.textContent = `${data.workers.length} active agent${data.workers.length === 1 ? '' : 's'}`;
-    if (!data.workers.length) row(workers, 'No active agents', 'The next OMP run will appear here.');
-    for (const worker of data.workers) {
-      const label = worker.parentId ? `↳ ${worker.role ?? 'Helper'}` : worker.agent;
-      row(workers, label, [worker.status, worker.model, worker.summary].filter(Boolean).join(' · '));
-    }
+    const now = Date.now();
+    const helpers = data.workers.filter(w => w.parentId).length;
+    const parents = data.workers.length - helpers;
+    heading.textContent = `${parents} agent${parents === 1 ? '' : 's'} · ${helpers} subagent${helpers === 1 ? '' : 's'}`;
+    workers.replaceChildren(...data.workers.map(w => agentRow(w, now)));
+    if (!data.workers.length) workers.append(element('div', 'No active agents reported. Check the OMP connection if a run is in progress.', muted));
+    const finished = data.finished ?? [];
+    history.box.hidden = !finished.length;
+    history.label.textContent = `Recently ended (${finished.length})`;
+    history.rows.replaceChildren(...finished.map(w => agentRow(w, now)));
+    hosts.box.hidden = !data.hosts.length;
+    hosts.rows.replaceChildren();
     for (const host of data.hosts) {
-      const resources = host.resources;
-      const cpu = resources ? `${resources.cpuCores.toFixed(2)}${resources.cpuLimitCores ? ` / ${resources.cpuLimitCores}` : ''} cores` : 'CPU unavailable';
-      const memory = resources ? `${bytes(resources.memoryBytes)}${resources.memoryLimitBytes ? ` / ${bytes(resources.memoryLimitBytes)}` : ''} RAM` : 'RAM unavailable';
-      const disk = resources ? `${bytes(resources.diskUsedBytes)} / ${bytes(resources.diskTotalBytes)} disk` : 'Disk unavailable';
-      row(hosts, `${host.name} · ${host.online ? 'online' : 'offline'}`, `${cpu} · ${memory} · ${disk}`);
+      const r = host.resources;
+      const cpu = r ? `${r.cpuCores.toFixed(2)}${r.cpuLimitCores ? ' / ' + r.cpuLimitCores : ''} cores` : '';
+      const memory = r ? `${bytes(r.memoryBytes)}${r.memoryLimitBytes ? ' / ' + bytes(r.memoryLimitBytes) : ''} RAM` : '';
+      const disk = r ? `${bytes(r.diskUsedBytes)} / ${bytes(r.diskTotalBytes)} disk` : '';
+      hosts.rows.append(element('div', [host.name, host.online ? 'Online' : 'Offline', cpu, memory, disk].filter(Boolean).join(' · '), muted));
     }
-    if (!data.hosts.length) row(hosts, 'No sandbox metrics', 'Resource reporting has not connected.');
-    status.textContent = `Updated ${new Date().toLocaleTimeString()}`;
+    status.textContent = 'Updated ' + new Date(now).toLocaleTimeString();
   } catch (error) {
-    status.textContent = `Live status unavailable: ${error.message}`;
+    heading.textContent = '';
+    workers.replaceChildren();
+    hosts.box.hidden = history.box.hidden = true;
+    hosts.rows.replaceChildren();
+    history.rows.replaceChildren();
+    status.textContent = 'Live status unavailable. Retrying in 15 seconds.';
+  } finally {
+    resize();
+    setTimeout(refresh, 15_000);
   }
-  resize();
 }
-call('GET', '/context').then(context => {
-  issueId = context.issue?.id;
-  refresh();
-  setInterval(refresh, 15_000);
-}).catch(error => { status.textContent = `Multica context unavailable: ${error.message}`; resize(); });
+refresh();

@@ -3,6 +3,13 @@ import assert from 'node:assert/strict';
 import { createServer } from 'node:http';
 import { createHmac } from 'node:crypto';
 import { once } from 'node:events';
+import { execFileSync } from 'node:child_process';
+import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { runInNewContext } from 'node:vm';
+import { MessageChannel, MessagePort } from 'node:worker_threads';
 import { collectWorkspace } from '../integrations/multica/workspace.mjs';
 import { createHookHandler, liveStatus, readOfficeSnapshot, verifyIssueAccess } from '../integrations/multica/plugin.mjs';
 
@@ -115,6 +122,23 @@ test('hook verifies raw signed bytes, rejects another workspace and deduplicates
   assert.equal(response.status, 200);
   assert.deepEqual((await response.json()).workers.map(worker => worker.id), ['main']);
   assert.equal(await send({ ...ui, input: { issue_id: uuid(12) } }), 403);
+  server.removeAllListeners('request');
+  server.on('request', createHookHandler({ secret: `whsec_${key}`, workspaceId, installationId,
+    panelOnly: true, snapshot: async () => snapshot, verifyIssue: async m => m.issue_id === childId, now: () => now }));
+  assert.equal(await send(message), 403);
+  assert.equal(await send({ ...ui, trigger: 'event', hook_key: 'activity', event_type: 'task.started' }), 403);
+  assert.equal(await send({ ...ui, issue_id: uuid(12), input: {} }), 403);
+  assert.equal(await send({ ...ui, input: undefined }), 200);
+  snapshot.workers.push({ workerId: 'private', orchestration: { provider: 'multica', issueId: uuid(12) } });
+  snapshot.finishedHelpers = [{ workerId: 'private-helper', parentId: 'private', orchestration: snapshot.workers[1].orchestration }];
+  const sidebar = JSON.stringify({ ...ui, issue_id: undefined, input: undefined });
+  const sig = createHmac('sha256', Buffer.from(key, 'hex')).update(`${timestamp}.${sidebar}`).digest('hex');
+  const overview = await fetch(url, { method: 'POST', body: sidebar,
+    headers: { 'x-multica-timestamp': timestamp, 'x-multica-signature': `v1=${sig}` } });
+  assert.equal(overview.status, 200);
+  const data = await overview.json();
+  assert.deepEqual(data.workers.map(w => w.id), ['main']);
+  assert.deepEqual(data.finished, []);
 });
 
 test('live status selects an issue and its native helpers', () => {
@@ -127,6 +151,82 @@ test('live status selects an issue and its native helpers', () => {
     resources: { sampledAt: new Date(now).toISOString(), cpuCores: 1, memoryBytes: 10, diskUsedBytes: 20, diskTotalBytes: 100 } }] };
   assert.deepEqual(liveStatus(snapshot, childId).workers.map(worker => worker.id), ['main', 'helper']);
   assert.equal(liveStatus(snapshot, childId).hosts[0].resources.diskTotalBytes, 100);
+});
+
+test('panel-only package uses the Multica port and clears stale activity on errors', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'subagent-ui-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  execFileSync(process.execPath, [fileURLToPath(new URL('../integrations/multica/package-plugin.mjs', import.meta.url)),
+    'https://hooks.example.com/hooks/multica', dir, '--panel-only']);
+  const manifest = JSON.parse(readFileSync(join(dir, 'multica.plugin.json'), 'utf8'));
+  assert.deepEqual(manifest.scopes, ['issues:read', 'net:hooks.example.com']);
+  assert.deepEqual(manifest.contributes.hooks.map(h => h.key), ['live_status']);
+  assert.deepEqual(manifest.contributes.surfaces.map(s => s.type), ['issue_panel', 'sidebar_panel']);
+  const { port1, port2 } = new MessageChannel();
+  t.after(() => { port1.close(); port2.close(); });
+  const node = () => ({
+    style: {}, children: [], textContent: '', setAttribute() {}, addEventListener() {},
+    append(...items) { this.children.push(...items); },
+    replaceChildren(...items) { this.children = items; },
+  });
+  const root = node();
+  const text = n => typeof n === 'string' ? n : [n.textContent, ...n.children.map(text)].join(' ');
+  let again;
+  runInNewContext(readFileSync(join(dir, 'ui/main.js'), 'utf8'), {
+    MessagePort, __multicaPluginBridgePortV2: port1,
+    document: { getElementById: () => root, createElement: node, body: { scrollHeight: 250 } },
+    clearTimeout, setTimeout(fn, ms) { if (ms === 15000) again = fn; else return setTimeout(fn, ms); },
+  });
+  const receive = async () => (await once(port2, 'message'))[0];
+  const context = await receive();
+  assert.equal(context.path, '/context');
+  port2.postMessage({ id: context.id, ok: true, data: { workspace: { id: workspaceId }, issue: { id: childId } } });
+  const action = await receive();
+  assert.equal(action.path, '/hooks/live_status');
+  assert.deepEqual(action.body, { trigger: 'ui', issue_id: childId });
+  port2.postMessage({ id: action.id, ok: true, data: { output: {
+    workers: [{ id: 'm', agent: 'Anders' }, { id: 'h', parentId: 'm', helperId: 'CacheTest-4', depth: 1,
+      model: 'example', lastTool: 'edit', status: 'thinking', editedFiles: 2, tokens: 123,
+      startedAt: new Date().toISOString(), lastTs: new Date().toISOString() }],
+    finished: [{ parentId: 'm', helperId: 'Helper-1', outcome: 'failed' }], hosts: [],
+  } } });
+  assert.equal((await receive()).kind, 'ui.resize');
+  assert.match(text(root), /1 agent .*1 subagent.*Anders.*CacheTest-4.*Thinking.*Last tool edit.*2 files edited.*123 tokens.*elapsed.*Last activity.*Helper-1.*Failed/);
+  const quietRefresh = again();
+  const poll = await receive();
+  const old = new Date(Date.now() - 185_000).toISOString();
+  port2.postMessage({ id: poll.id, ok: true, data: { output: {
+    workers: [
+      { id: 'm', agent: 'Anders', lastTs: old, summary: 'Awaiting helper work' },
+      { id: 'h', parentId: 'm', helperId: 'CacheTest-4', status: 'tool_end', lastTool: 'read',
+        runningTool: 'bash', modelReplies: 23, lastTs: old, reportedAt: new Date().toISOString() },
+    ], hosts: [],
+  } } });
+  await quietRefresh;
+  assert.equal((await receive()).kind, 'ui.resize');
+  assert.match(text(root), /Awaiting helper work.*Quiet .*Using tool.*Running bash.*23 model replies.*Last activity 3m.*Last report \d+s ago/);
+  assert.doesNotMatch(text(root), /Quiet .*Awaiting|stuck|Helper-1/i);
+  const refresh = again();
+  const retry = await receive();
+  port2.postMessage({ id: retry.id, ok: false, error: 'sensitive error' });
+  await refresh;
+  assert.match(text(root), /unavailable/);
+  assert.doesNotMatch(text(root), /sensitive error|CacheTest-4|Helper-1/);
+});
+
+test('worker tree is parent-first and rejects cross-issue, cross-task and cyclic relationships', () => {
+  const orchestration = { provider: 'multica', taskId: 'a', issueId: childId };
+  const workers = [
+    { workerId: 'grandchild', parentId: 'child' },
+    { workerId: 'child', parentId: 'main', orchestration },
+    { workerId: 'other', parentId: 'main', orchestration: { ...orchestration, issueId: uuid(32) } },
+    { workerId: 'unrelated', parentId: 'child', orchestration: { ...orchestration, taskId: 'b' } },
+    { workerId: 'a', parentId: 'b', orchestration }, { workerId: 'b', parentId: 'a', orchestration },
+    { workerId: 'main', orchestration, summary: 'do not forward raw output' },
+  ];
+  const result = liveStatus({ workers }, childId);
+  assert.deepEqual(result.workers.map(w => [w.id, w.depth]), [['main', 0], ['child', 1], ['grandchild', 2]]);
+  assert.doesNotMatch(JSON.stringify(result), /raw output/);
 });
 
 test('issue panel access uses the invocation-scoped Multica callback', async () => {
