@@ -121,8 +121,12 @@ export function createFeed(opts: { onPick(workerId: string): void; onToggle(): v
     const intern = !!(e.parentId || w?.parentId);
     const offlineNotice = !w && isRemote(e.host) && e.kind === "error";
     const sleeper = waitingAgentName(e.workerId);
+    const task = e.orchestration ?? w?.orchestration;
+    const action = task?.provider === "multica" && task.issue
+      ? `${task.issue} · ${e.kind === "session_start" ? "started a run" : e.kind === "session_end" ? "ended a run" : line.text}`
+      : line.text;
     const who = sleeper ?? (offlineNotice && isRemote(e.host) ? hostName(e.host.kind) : e.agent === "omp" && (e.orchestration?.provider === "multica" || w?.orchestration?.provider === "multica")
-      ? personName(e.workerId) : intern ? e.role || w?.role || "intern" : e.agent === "omp" ? e.role || w?.role || e.project || w?.project || "unknown" : e.project || w?.project || "unknown");
+      ? ((e.parentId || w?.parentId ? e.role || w?.role : e.multicaAgentName || w?.multicaAgentName) || personName(e.workerId)) : intern ? e.role || w?.role || "intern" : e.agent === "omp" ? e.role || w?.role || e.project || w?.project || "unknown" : e.project || w?.project || "unknown");
     const ts = parseTs(e.ts);
     const agoEl = h("time", { class: "ago", text: ago(ts), attrs: { datetime: new Date(ts).toISOString() } });
     const countEl = h("span", { class: "row-count", text: "" });
@@ -137,11 +141,11 @@ export function createFeed(opts: { onPick(workerId: string): void; onToggle(): v
       "button",
       {
         class: "row-btn",
-        attrs: { type: "button", "aria-label": `${sleeper ? "Multica" : agentName(e.agent)}, ${who}: ${line.text}` },
+        attrs: { type: "button", "aria-label": `${sleeper ? "Multica" : agentName(e.agent)}, ${who}: ${action}` },
         on: { click: () => opts.onPick(meta.workerId) },
       },
       logo(e.agent, "row-logo"),
-      h("span", { class: "row-main" }, top, h("span", { class: "row-what" }, glyph(line.glyph, 2), h("span", { class: "what", text: line.text }))),
+      h("span", { class: "row-main" }, top, h("span", { class: "row-what" }, glyph(line.glyph, 2), h("span", { class: "what", text: action }))),
     );
     const li = h("li", { class: `row tone-${line.tone}${animate ? " enter" : ""}${e.workerId === selected ? " is-selected" : ""}`, attrs: { "data-agent": e.agent } }, btn);
     if (animate) li.addEventListener("animationend", () => li.classList.remove("enter"), { once: true });

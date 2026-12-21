@@ -513,6 +513,51 @@ test("control store: a control_info that lands while GET /api/control is out isn
 });
 
 
+test("one Multica desk retains individual tasks, helpers and selection through handover", () => {
+  const crew = new Crew(() => 0), model = new OfficeModel();
+  const ts = new Date().toISOString();
+  const snapshot = { version:1, startedAt:ts, demo:false, recent:[], workers:[] };
+  model.load(snapshot);
+  crew.load(snapshot);
+  let seq = 0;
+  const emit = (workerId, kind, extra={}) => {
+    const e = { seq:++seq, ts, kind, workerId, agent:"omp", workspaceId:"workspace", project:"Project",
+      placement:"office", multicaAgentName:"Columbo", orchestration:{provider:"multica", role:"leader",
+        agentId:"detective", taskId:workerId, issueId:"same-issue", runId:"same-team:same-issue"}, ...extra };
+    const before = model.deskId(workerId);
+    crew.apply(model.deskEvent(e, model.apply(e), before));
+  };
+  emit("a","session_start"); emit("b","session_start"); emit("c","session_start");
+  emit("child","subagent_start",{parentId:"b"});
+  emit("b","tool_start",{tool:"read"});
+  assert.equal(crew.workers.size,2);
+  assert.equal(crew.workers.get("a").orchestration.deskRuns,3);
+  assert.equal(model.workers.get("child").parentId,"b");
+  assert.equal(crew.workers.get("child").parentId,"a");
+  assert.equal(model.get("a").toolCalls,0);
+  assert.equal(model.get("b").toolCalls,1);
+  assert.equal(model.byAgent().omp,2);
+  const view = model.deskSnapshot(snapshot);
+  assert.equal(view.workers.length,2);
+  assert.equal(view.workers[0].toolCalls,1);
+  crew.load(view);
+  crew.selected="a";
+  emit("a","session_end");
+  assert.equal(crew.selected,"b");
+  assert.equal(crew.workers.get("b").orchestration.deskRuns,2);
+  assert.equal(crew.workers.get("child").parentId,"b");
+  emit("c","session_end");
+  assert.equal(crew.workers.get("b").leaving,false);
+  assert.equal(crew.workers.get("b").orchestration.deskRuns,1);
+  emit("other","session_start",{workspaceId:"different"});
+  emit("namesake","session_start",{orchestration:{provider:"multica",agentId:"other",taskId:"namesake",role:"solo"}});
+  emit("legacy","session_start",{orchestration:{provider:"multica",taskId:"legacy",role:"solo"}});
+  assert.equal(model.runsAtDesk(model.get("b")).length,1);
+  assert.equal(model.deskSnapshot(snapshot).workers.length,5);
+  emit("b","session_end");
+  assert.equal(crew.workers.get("b").leaving,true);
+});
+
 test("Docker Sandbox OMP sessions and helpers share one cloud pod per sandbox",()=>{
   const layout=new Layout();
   const first={kind:"docker-sandbox",id:"sandbox-one",name:"Teck.Monorepo"};

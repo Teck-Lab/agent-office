@@ -188,7 +188,12 @@ export function createTopbar(opts: { onNeedsYou?: () => void } = {}): Topbar {
         if (changed) s.el.setAttribute("aria-label", `${s.ticker.text} ${s.label}`);
         return changed;
       };
-      set(stats.workers, model.workers.size);
+      const counts = model.byAgent();
+      const workers = Object.values(counts).reduce((total, count) => total + count, 0);
+      stats.workers.label = workers === 1 ? "worker" : "workers";
+      if (set(stats.workers, workers)) {
+        for (const label of stats.workers.el.querySelectorAll<HTMLElement>(".stat-label span")) setText(label, stats.workers.label);
+      }
       set(stats.calls, model.toolCalls);
       set(stats.tokens, model.tokens);
       if (set(stats.flips, model.flips) && animate && model.flips > lastFlips) {
@@ -205,7 +210,6 @@ export function createTopbar(opts: { onNeedsYou?: () => void } = {}): Topbar {
       needsTicker.set(waiting, animate);
       needs.hidden = needsSep.hidden = waiting === 0;
       needs.setAttribute("aria-label", `${waiting} need${waiting === 1 ? "s" : ""} you: show`);
-      const counts = model.byAgent();
       const present = AGENTS.filter((a) => (counts[a] ?? 0) > 0);
       // Only who is here: an empty office shows no row of zeros (the empty card lists every agent).
       const shown = new Set(present);

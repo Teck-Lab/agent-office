@@ -15,7 +15,7 @@ import { createInspector } from "./inspector.ts";
 import { agentName, hostLabel, isRemote } from "./logos.ts";
 import { cameraFlash, createConnPill, createEmpty, createHelp, createStreamHint } from "./overlays.ts";
 import { Sound } from "./sound.ts";
-import { OfficeModel } from "./state.ts";
+import { OfficeModel, deskKey } from "./state.ts";
 import { personName, waitingAgentName } from "./person-name.ts";
 import { Toasts } from "./toasts.ts";
 import { createToolbar } from "./toolbar.ts";
@@ -79,6 +79,7 @@ const isPhone = () => matchMedia("(max-width: 640px)").matches;
 
 export function mountChrome(root: HTMLElement, scene: OfficeScene): Chrome {
   const model = new OfficeModel();
+  let latestSnapshot: Snapshot;
   const sound = new Sound();
   const toasts = new Toasts();
   const topbar = createTopbar({ onNeedsYou: nextWaiting });
@@ -104,7 +105,10 @@ export function mountChrome(root: HTMLElement, scene: OfficeScene): Chrome {
   };
 
   const appearance=createAppearance(p=>scene.setAppearance?.(p));
-  const inspector = createInspector({ onClose: () => select(null), onFocus: (id) => safe(() => scene.focus(id)) });
+  const inspector = createInspector({
+    onClose: () => select(null), onFocus: (id) => safe(() => scene.focus(model.deskId(id))),
+    runs: w => model.runsAtDesk(w), onRun: id => select(id),
+  });
   const feed = createFeed({ onPick: (id) => select(id, true), onToggle: () => setFeed(!feed.isOpen()) });
 
   /* ---- the control plane ---- */
@@ -431,8 +435,9 @@ export function mountChrome(root: HTMLElement, scene: OfficeScene): Chrome {
     if (id && !model.get(id)) return;
     clearTimeout(goneTimer);
     selected = id;
-    safe(() => scene.select(id));
-    if (id && focus) safe(() => scene.focus(id));
+    const desk = id && model.deskId(id);
+    safe(() => scene.select(desk));
+    if (desk && focus) safe(() => scene.focus(desk));
     feed.highlight(id);
     const w = model.get(id);
     const s = store.forWorker(id);
@@ -569,7 +574,7 @@ export function mountChrome(root: HTMLElement, scene: OfficeScene): Chrome {
     const project = w?.project || e.project || "an agent";
     const who = waitingAgentName(e.workerId) ??
       (e.agent === "omp" && (e.orchestration?.provider === "multica" || w?.orchestration?.provider === "multica")
-        ? personName(e.workerId) : e.agent === "omp" && (e.role || w?.role) ? `${e.role || w?.role} · OMP` : `${project} · ${agentName(e.agent)}`);
+        ? ((e.parentId || w?.parentId ? e.role || w?.role : e.multicaAgentName || w?.multicaAgentName) || personName(e.workerId)) : e.agent === "omp" && (e.role || w?.role) ? `${e.role || w?.role} · OMP` : `${project} · ${agentName(e.agent)}`);
     const brand = BRAND[e.agent]?.color;
     // the clip's caption for each big moment
     if (e.kind === "test_fail") replay.moment(`${who} flipped a table${e.summary ? ` — ${e.summary}` : ""}`, "#ff5a52");
@@ -698,7 +703,8 @@ export function mountChrome(root: HTMLElement, scene: OfficeScene): Chrome {
       // a (re)connect: the control plane may have changed while we were away
       void store.fromSnapshot(s.control);
       model.load(s);
-      safe(() => scene.load(s));
+      latestSnapshot = s;
+      safe(() => scene.load(model.deskSnapshot(s)));
       topbar.setDemo(!!s.demo);
       topbar.update(model, false);
       this.approvals(s.approvalNotices ?? []);
@@ -712,8 +718,17 @@ export function mountChrome(root: HTMLElement, scene: OfficeScene): Chrome {
       }
     },
     apply(e) {
+      const previous = model.get(e.workerId);
+      const oldKey = deskKey(previous);
+      const previousDesk = model.deskId(e.workerId);
       const change = model.apply(e);
-      safe(() => scene.apply(e));
+      safe(() => {
+        if (previous && !change.left && oldKey !== deskKey(change.worker) && latestSnapshot) {
+          // A run can resolve its task identity after it has already appeared.
+          scene.load(model.deskSnapshot(latestSnapshot));
+          if (selected) scene.select(model.deskId(selected));
+        } else scene.apply(model.deskEvent(e, change, previousDesk));
+      });
       if(e.kind==="host_status"){topbar.update(model,true);return;}
       if (panel.isOpen()) panel.workerEvent(e);
       if (change.renamed) {
@@ -738,10 +753,16 @@ export function mountChrome(root: HTMLElement, scene: OfficeScene): Chrome {
       topbar.update(model, true);
       feed.push(e, model);
       if (selected && selected === e.workerId && !panel.isOpen()) {
-        if (change.left) {
+        if (change.left && deskKey(change.left) && model.runsAtDesk(change.left).length) {
+          select(model.runsAtDesk(change.left)[0].workerId);
+        } else if (change.left) {
           inspector.gone();
           goneTimer = window.setTimeout(() => select(null), 2400);
         } else if (change.worker) inspector.update(change.worker);
+      } else if (selected && !panel.isOpen()) {
+        const current = model.get(selected);
+        const key = deskKey(current);
+        if (current && key && (key === oldKey || key === deskKey(change.worker))) inspector.update(current);
       }
       moments(e);
       if (change.joined || change.left) refreshEmpty();
