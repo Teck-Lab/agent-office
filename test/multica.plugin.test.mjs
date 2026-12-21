@@ -166,7 +166,7 @@ test('panel-only package uses the Multica port and clears stale activity on erro
   const { port1, port2 } = new MessageChannel();
   t.after(() => { port1.close(); port2.close(); });
   const node = () => ({
-    style: {}, children: [], textContent: '', setAttribute() {}, addEventListener(name, fn) { this[name] = fn; },
+    style: { setProperty() {} }, dataset: {}, children: [], textContent: '', setAttribute() {}, addEventListener(name, fn) { this[name] = fn; },
     append(...items) { this.children.push(...items); },
     replaceChildren(...items) { this.children = items; },
   });
@@ -175,7 +175,7 @@ test('panel-only package uses the Multica port and clears stale activity on erro
   let again;
   runInNewContext(readFileSync(join(dir, 'ui/main.js'), 'utf8'), {
     MessagePort, __multicaPluginBridgePortV2: port1,
-    document: { getElementById: () => root, createElement: node, body: { scrollHeight: 250 } },
+    document: { getElementById: () => root, createElement: node, head: node(), activeElement: null },
     clearTimeout, setTimeout(fn, ms) { if (ms === 15000) again = fn; else return setTimeout(fn, ms); },
   });
   const receive = async () => (await once(port2, 'message'))[0];
@@ -193,6 +193,9 @@ test('panel-only package uses the Multica port and clears stale activity on erro
   } } });
   assert.equal((await receive()).kind, 'ui.resize');
   assert.match(text(root), /1 agent .*1 subagent.*Anders.*CacheTest-4.*Thinking.*Last tool edit.*2 files edited.*123 tokens.*elapsed.*Last activity.*Helper-1.*Failed/);
+  const active = root.children[1];
+  assert.equal(active.children[1].className, 'agent');
+  active.children[1].open = true;
   const quietRefresh = again();
   const poll = await receive();
   const old = new Date(Date.now() - 185_000).toISOString();
@@ -204,10 +207,11 @@ test('panel-only package uses the Multica port and clears stale activity on erro
     ], hosts: [],
   } } });
   await quietRefresh;
+  assert.equal(active.children[1].open, true);
   assert.equal((await receive()).kind, 'ui.resize');
   assert.match(text(root), /Awaiting helper work.*Quiet .*Using tool.*Running bash.*23 model replies.*Last activity 3m.*Last report \d+s ago/);
   assert.doesNotMatch(text(root), /Quiet .*Awaiting|stuck|Helper-1/i);
-  const scope = root.children[0];
+  const scope = root.children[0].children[0].children[0];
   scope.value = 'workspace';
   scope.change();
   const overview = await receive();

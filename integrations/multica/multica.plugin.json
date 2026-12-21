@@ -2,7 +2,7 @@
   "manifest_version": 1,
   "key": "dk.tecklab.agent-office",
   "name": "Agent Office",
-  "version": "1.2.0",
+  "version": "1.3.0",
   "description": "Shows live agent helpers and sandbox resources in Multica and workflow activity in Agent Office.",
   "author": { "name": "Teck Lab", "url": "https://github.com/Teck-Lab" },
   "scopes": ["issues:read", "tasks:read", "net:agent-office.example.com"],
