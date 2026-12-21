@@ -3,6 +3,8 @@ import assert from 'node:assert/strict';
 import { build } from 'esbuild';
 import { createServer } from 'node:http';
 import { once } from 'node:events';
+import { liveStatus } from '../integrations/multica/plugin.mjs';
+import activate from '../integrations/omp/agent-office.mjs';
 import { mkdtempSync, writeFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -37,6 +39,94 @@ test('external ingestion is opt-in, authenticated and rejects browser origins', 
   assert.equal((await on.send({ events: [] }, { Authorization: 'Bearer invalid' })).status, 401);
   assert.equal((await on.send({ sourceId: 'unknown', events: [] })).status, 401);
   assert.equal((await on.send({ events: [] }, { Origin: 'https://other.example' })).status, 403);
+});
+
+test('OMP helpers reach their signed workspace snapshot with private file counts and explicit endings', async t => {
+  const { config, send } = await office(t);
+  const workspaceId = crypto.randomUUID(), issueId = crypto.randomUUID();
+  const workflow = { ...source, token: 'b'.repeat(64), workspaceId, workflow: true };
+  writeFileSync(config, JSON.stringify({ version: 2, sources: {
+    [sourceId]: { ...source, workspaceId }, workflow,
+    other: { ...workflow, workspaceId: crypto.randomUUID(), token: 'c'.repeat(64) },
+  } }));
+  async function snapshot(id = 'workflow') {
+    const r = await send({ sourceId: id, events: [], wantSnapshot: true },
+      { Authorization: 'Bearer ' + (id === 'workflow' ? workflow.token : 'c'.repeat(64)) });
+    assert.equal(r.status, 202);
+    return JSON.parse(r.body).snapshot;
+  }
+  const taskId = crypto.randomUUID();
+  const old = process.env.MULTICA_TASK_ID;
+  process.env.MULTICA_TASK_ID = taskId;
+  t.after(() => { if (old === undefined) delete process.env.MULTICA_TASK_ID; else process.env.MULTICA_TASK_ID = old; });
+  const events = [];
+  function observer(agent) {
+    const hooks = new Map();
+    const ctx = { agent, sessionManager: { getSessionId: () => agent.id, getBranch: () => [] }, model: { id: 'test-model' } };
+    activate({ on: (name, fn) => hooks.set(name, fn) }, {
+      reporter: { publish: e => events.push(event(e.kind, e.workerId, e)) },
+      readMulticaTask: async () => ({ coordination: { provider: 'multica', role: 'solo', taskId, issueId } }),
+      readMulticaIssueStatus: async () => null,
+    });
+    return (kind, e = {}) => hooks.get(kind)(e, ctx);
+  }
+  const parent = observer({ kind: 'main', id: 'Main', name: 'Anders' });
+  parent('session_start');
+  await new Promise(resolve => setImmediate(resolve));
+  parent('agent_start');
+  const child = observer({ kind: 'sub', id: 'CacheTest-4', parentId: 'Main', name: 'Executor' });
+  child('session_start');
+  for (const [id, path, failed] of [['1', '/private/src.cs', false], ['2', '/private/src.cs', false], ['3', '/secret', true]]) {
+    child('tool_execution_start', { toolName: 'edit', toolCallId: id, args: { input: 'private patch' } });
+    child('tool_execution_end', { toolName: 'edit', toolCallId: id, result: { details: { path } }, isError: failed });
+  }
+  assert.doesNotMatch(JSON.stringify(events), /private|secret/);
+  assert.equal((await send({ events: events.splice(0) })).status, 202);
+  const live = liveStatus(await snapshot(), issueId);
+  assert.equal(live.workers.length, 2);
+  const helper = live.workers[1];
+  assert.equal(helper.parentId, live.workers[0].id);
+  assert.equal(helper.helperId, 'CacheTest-4');
+  assert.equal(helper.lastTool, 'edit');
+  assert.equal(helper.toolCalls, 3);
+  assert.equal(helper.editedFiles, 1);
+  assert.ok(Date.parse(helper.startedAt));
+  const reply = { role: 'assistant', timestamp: Date.now(), usage: { totalTokens: 127 }, stopReason: 'toolUse' };
+  child('message_end', { message: reply });
+  child('message_end', { message: reply });
+  assert.equal(events.length, 1, 'a repeated model response is not progress');
+  const usage = events.shift();
+  assert.equal(usage.kind, 'usage');
+  usage.ts = new Date(Date.parse(helper.lastTs) + 1).toISOString();
+  assert.equal((await send({ events: [usage] })).status, 202);
+  const updated = liveStatus(await snapshot(), issueId).workers[1];
+  assert.equal(updated.modelReplies, 1);
+  assert.equal(updated.tokens, 127);
+  assert.equal(updated.lastTs, usage.ts);
+  assert.equal(updated.status, helper.status);
+  assert.equal((await send({ events: [], heartbeat: [usage.workerId] })).status, 202);
+  const quiet = liveStatus(await snapshot(), issueId).workers[1];
+  assert.equal(quiet.lastTs, updated.lastTs);
+  assert.ok(Date.parse(quiet.reportedAt) >= Date.parse(updated.reportedAt));
+  child('message_end', { message: { role: 'assistant', stopReason: 'stop' } });
+  child('agent_end');
+  assert.equal((await send({ events: events.splice(0) })).status, 202);
+  const after = await snapshot();
+  assert.equal(liveStatus(after, issueId).workers.length, 1);
+  assert.equal(liveStatus(after, issueId).finished[0].outcome, 'completed');
+  assert.equal(liveStatus(after, issueId).finished[0].modelReplies, 1);
+  assert.deepEqual(liveStatus(after, crypto.randomUUID()).finished, []);
+  assert.deepEqual((await snapshot('other')).finishedHelpers, []);
+  assert.equal(JSON.parse((await send({ events: [], wantSnapshot: true })).body).snapshot.finishedHelpers, undefined);
+  child('agent_start');
+  assert.equal((await send({ events: events.splice(0) })).status, 202);
+  assert.deepEqual((await snapshot()).finishedHelpers, []);
+  const reused = liveStatus(await snapshot(), issueId).workers[1];
+  assert.equal(reused.toolCalls, 0);
+  assert.equal(reused.editedFiles, 0);
+  child('agent_end');
+  assert.equal((await send({ events })).status, 202);
+  assert.equal(liveStatus(await snapshot(), issueId).finished[0].outcome, 'ended');
 });
 
 test('workspace workflow source shows CI and a sleeping desk until the corresponding live run arrives', async t => {

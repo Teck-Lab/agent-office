@@ -22,6 +22,25 @@ type Source = { token: string; project?: string; workspaceId?: string; host: Hos
 const hostKinds = new Set(['docker-sandbox', 'local', 'ssh', 'daytona', 'boat', 'railway', 'vercel']);
 const record = (v: unknown): v is Record<string, unknown> => !!v && typeof v === 'object' && !Array.isArray(v);
 
+// Optional producer metadata for signed workflow snapshots only.
+function readActivity(value: unknown, ts: string) {
+  if (!record(value) || typeof value.startedAt !== 'string' ||
+      !(Date.parse(value.startedAt) <= Date.parse(ts)) ||
+      !Number.isSafeInteger(value.toolCalls) || Number(value.toolCalls) < 0 ||
+      !Number.isSafeInteger(value.editedFiles) || Number(value.editedFiles) < 0) return;
+  return {
+    startedAt: new Date(value.startedAt).toISOString(),
+    helperId: label(value.helperId), lastTool: label(value.lastTool, 48),
+    runningTool: label(value.runningTool, 48),
+    modelReplies: Number.isSafeInteger(value.modelReplies) && Number(value.modelReplies) >= 0
+      ? Number(value.modelReplies) : undefined,
+    toolCalls: Number(value.toolCalls), editedFiles: Number(value.editedFiles),
+    outcome: typeof value.outcome === 'string' && ['completed', 'failed', 'cancelled', 'ended'].includes(value.outcome)
+      ? value.outcome : undefined,
+  };
+}
+type Activity = ReturnType<typeof readActivity>;
+
 export function createExternalIngest(configPath: string, state: OfficeState, options: {
   now?:()=>number; schedule?:typeof setInterval; cancel?:typeof clearInterval;
   onApprovals?:(notices:ApprovalNotice[])=>void;
@@ -29,7 +48,9 @@ export function createExternalIngest(configPath: string, state: OfficeState, opt
 } = {}) {
   const sources = new Map<string,{host:Host;at:number;online:boolean;metrics:boolean}>();
   const seen = new Map<string, number>();
-  const active = new Map<string, { at: number; event: RawEvent }>();
+  const active = new Map<string, { at: number; event: RawEvent; activity?: Activity; lastUsage?: string }>();
+  // The animation drops helpers immediately. Keep explicit endings across UI refreshes.
+  const finished = new Map<string, { at: number; worker: WorkerState & { activity?: Activity } }>();
   // Older loaded OMP observers heartbeat warm/finished helpers indefinitely.
   // Dormancy is presentation-only; a real new turn can reuse the same identity.
   const dormant = new Map<string,{at:number; parkedAt:number; state:WorkerState; event:RawEvent}>();
@@ -94,6 +115,7 @@ export function createExternalIngest(configPath: string, state: OfficeState, opt
   const protectedWaits = new Set(['Awaiting approval','Awaiting helper work','Awaiting continuation']);
   const sweep = () => {
     const time = now();
+    for (const [id, row] of finished) if (time - row.at >= 600_000) finished.delete(id);
     for(const [sourceId,source] of sources)if(source.online&&time-source.at>60_000){
       source.online=false;
       if(source.metrics||[...active.keys()].some(id=>id.startsWith(`external:${sourceId}:`)))state.connection(source.host,false);
@@ -194,7 +216,7 @@ export function createExternalIngest(configPath: string, state: OfficeState, opt
             Number(value.diskUsedBytes) > Number(value.diskTotalBytes)) return reply(res,400,'Invalid resources');
         resources = value as unknown as HostResources;
       }
-      const pending: { id: string; event: RawEvent }[] = [];
+      const pending: { id: string; event: RawEvent; activity?: Activity }[] = [];
       for (const value of packet.events) {
         if (!record(value) || typeof value.eventId !== 'string' || !ID.test(value.eventId) ||
             typeof value.workerId !== 'string' || !ID.test(value.workerId) ||
@@ -213,7 +235,7 @@ export function createExternalIngest(configPath: string, state: OfficeState, opt
         const orchestration = cleanOrchestration(value.orchestration);
         if (value.orchestration !== undefined && value.orchestration !== null && !orchestration) return reply(res, 400, 'Invalid coordination');
         const prefix = `external:${sourceId}:`;
-        pending.push({ id: `${sourceId}:${value.eventId}`, event: {
+        pending.push({ id: `${sourceId}:${value.eventId}`, activity: readActivity(value.activity, value.ts), event: {
           ts: value.ts, agent: value.agent as RawEvent['agent'], workerId: prefix + value.workerId,
           ...(meeting?{meeting}:{}),
           ...(value.nativeKind?{nativeKind:value.nativeKind as 'main'|'sub'}:{}),
@@ -251,7 +273,7 @@ export function createExternalIngest(configPath: string, state: OfficeState, opt
         if(JSON.stringify(after)!==before)options.onApprovals?.(after);
       }
       sweep();
-      for (const { id, event } of pending) {
+      for (const { id, event, activity } of pending) {
         if (seen.has(id)) continue;
         if (seen.size >= 10_000) seen.delete(seen.keys().next().value!);
         seen.set(id, now());
@@ -271,9 +293,23 @@ export function createExternalIngest(configPath: string, state: OfficeState, opt
           state.ingest({...withWorkflowStage(event),kind:'subagent_start',plan:event.plan??sleeping.state.plan,tokenTotal:event.tokenTotal??sleeping.state.tokens});
         }
         if (!active.has(event.workerId) && active.size+dormant.size >= 1024) continue;
+        if (event.kind === 'subagent_end' && event.parentId && event.orchestration?.provider === 'multica') {
+          if (finished.size >= 200) finished.delete(finished.keys().next().value!);
+          finished.set(event.workerId, { at: now(), worker: {
+            workerId: event.workerId, parentId: event.parentId, workspaceId: event.workspaceId,
+            agent: event.agent, role: event.role, model: event.model, multicaAgentName: event.multicaAgentName,
+            project: event.project, orchestration: event.orchestration, status: 'subagent_end', lastTs: event.ts,
+            tokens: event.tokenTotal ?? 0, toolCalls: activity?.toolCalls ?? 0, filesTouched: activity?.editedFiles ?? 0,
+            activity,
+          } });
+        } else finished.delete(event.workerId);
         state.ingest(withWorkflowStage(event));
         if (event.kind === 'session_end' || event.kind === 'subagent_end') active.delete(event.workerId);
-        else active.set(event.workerId, { at: now(), event });
+        else {
+          // A usage event advances the panel clock without changing the Office pose.
+          const lastUsage = event.kind === 'usage' ? event.ts : active.get(event.workerId)?.lastUsage;
+          active.set(event.workerId, { at: now(), event, activity, lastUsage });
+        }
       }
       const live: string[] = [];
       for (const id of (packet.heartbeat ?? []) as string[]) {
@@ -295,7 +331,13 @@ export function createExternalIngest(configPath: string, state: OfficeState, opt
       const visibleWorkers = current?.workers.filter(visible) ?? [];
       const visibleHostIds = new Set([source.host.id, ...visibleWorkers.map(w=>w.host?.id).filter((id):id is string=>!!id)]);
       const snapshot = current ? { version: 1, startedAt: current.startedAt, demo: false,
-        workers: visibleWorkers,
+        workers: source.workflow ? visibleWorkers.map(w => {
+          const report = active.get(w.workerId);
+          if (!report) return w;
+          return { ...w, activity: report.activity, reportedAt: new Date(report.at).toISOString(),
+            lastActivityAt: report.lastUsage && Date.parse(report.lastUsage) > Date.parse(w.lastTs) ? report.lastUsage : w.lastTs };
+        }) : visibleWorkers,
+        ...(source.workflow ? { finishedHelpers: [...finished.values()].map(row => row.worker).filter(visible) } : {}),
         hosts: current.hosts?.filter(h=>source.workspaceId ? h.workspaceId===source.workspaceId : visibleHostIds.has(h.host.id)),
         meetings: current.meetings?.filter(m=>m.sourceId===sourceId),
         recent: current.recent.filter(visible).slice(-100) } : undefined;

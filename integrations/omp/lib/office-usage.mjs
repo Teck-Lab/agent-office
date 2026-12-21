@@ -69,6 +69,7 @@ export function createOfficeUsage() {
   }
   return {
     total(ctx) { return ledgerFor(ctx).total; },
+    replies(ctx) { return ledgerFor(ctx).messages.size; },
     observe(message, ctx) { const ledger = ledgerFor(ctx); observeInto(ledger, message); return ledger.total; },
   };
 }
