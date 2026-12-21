@@ -56,6 +56,22 @@ const rule = '1px solid var(--border,#8884)';
 const root = document.getElementById('root');
 root.style.cssText = 'padding:10px 12px;display:grid;gap:8px;color:var(--foreground);font:13px/1.45 var(--font-ui,system-ui);overflow-wrap:anywhere;font-variant-numeric:tabular-nums';
 const heading = element('strong');
+const scope = element('select', '', 'justify-self:start;color:inherit;background:var(--background,transparent);font:inherit;border:1px solid var(--border,#8884);border-radius:5px;padding:3px 6px');
+scope.setAttribute('aria-label', 'Activity scope');
+for (const [value, title] of [['issue', 'This issue'], ['workspace', 'Workspace']]) {
+  const option = element('option', title);
+  option.value = value;
+  scope.append(option);
+}
+let nextRefresh;
+scope.addEventListener('change', () => {
+  clearTimeout(nextRefresh);
+  heading.textContent = '';
+  workers.replaceChildren();
+  history.box.hidden = hosts.box.hidden = true;
+  status.textContent = 'Loading activity…';
+  void refresh();
+});
 const workers = element('div');
 const status = element('div', 'Connecting to Multica…', muted);
 status.setAttribute('role', 'status');
@@ -70,7 +86,7 @@ function disclosure(title) {
 const history = disclosure('Recently ended');
 const hosts = disclosure('Sandbox resources');
 history.box.hidden = hosts.box.hidden = true;
-root.append(heading, workers, history.box, hosts.box, status);
+root.append(scope, heading, workers, history.box, hosts.box, status);
 
 const labels = {
   tool_start: 'Using tool', tool_end: 'Working', thinking: 'Thinking', prompt: 'Starting',
@@ -115,13 +131,14 @@ function agentRow(w, now) {
 }
 
 async function refresh() {
+  scope.disabled = true;
   try {
     if (issueId === undefined) {
       const context = await call('GET', '/context');
-      if (!context?.workspace?.id || (context.issue && !context.issue.id)) throw Error('Missing Multica context');
-      issueId = context.issue?.id ?? null;
+      if (!context?.workspace?.id || !context.issue?.id) throw Error('Missing Multica issue context');
+      issueId = context.issue.id;
     }
-    const result = await call('POST', '/hooks/live_status', { trigger: 'ui', ...(issueId ? { issue_id: issueId } : {}) });
+    const result = await call('POST', '/hooks/live_status', { trigger: 'ui', ...(scope.value === 'workspace' ? {} : { issue_id: issueId }) });
     const data = result?.output ?? result;
     if (!Array.isArray(data?.workers) || !Array.isArray(data?.hosts)) throw Error(result?.error ?? 'Invalid live status');
     const now = Date.now();
@@ -153,7 +170,8 @@ async function refresh() {
     status.textContent = 'Live status unavailable. Retrying in 15 seconds.';
   } finally {
     resize();
-    setTimeout(refresh, 15_000);
+    scope.disabled = false;
+    nextRefresh = setTimeout(refresh, 15_000);
   }
 }
 refresh();
