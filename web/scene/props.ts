@@ -34,6 +34,25 @@ const lt = (c: string, t = 0.3) => mix(c, C.white, t);
 
 const deskCache = new Map<string, Bitmap>();
 export const DESK_BM_H = 22;
+/** Staggered pages with index tabs. The name tag carries the exact count. */
+export function runPapers(g: CanvasRenderingContext2D, x: number, y: number, count: number) {
+  const tabs = ["#54b4bc", "#efae51", "#a58ce0", "#e68573", "#72be89"];
+  g.fillStyle = "#342c40";
+  g.fillRect(x, y + 2, 8, 4);
+  for (let i = 0; i < Math.min(count, tabs.length); i++) {
+    const left = x + (i % 2), top = y - i * 2;
+    g.fillStyle = "#8092a7";
+    g.fillRect(left, top, 7, 5);
+    g.fillStyle = "#fff6db";
+    g.fillRect(left, top, 7, 4);
+    g.fillStyle = tabs[i];
+    g.fillRect(left + 6, top, 2, 2);
+    g.fillStyle = "#9ca6af";
+    g.fillRect(left + 1, top + 1, 4, 1);
+    g.fillRect(left + 1, top + 3, 2, 1);
+  }
+}
+
 /** Desk body (top, front, legs), origin = top-left of the surface. */
 export function deskBody(key: ArtKey): Bitmap {
   const k = "desk" + key;

@@ -24,7 +24,10 @@ export interface Inspector {
   setOrigin(text: string | null): void;
 }
 
-export function createInspector(opts: { onClose(): void; onFocus(workerId: string): void }): Inspector {
+export function createInspector(opts: {
+  onClose(): void; onFocus(workerId: string): void;
+  runs(w: Worker): Worker[]; onRun(id: string): void;
+}): Inspector {
   const logoSlot = h("span", { class: "ins-logo" });
   const agentEl = h("span", { class: "ins-agent" });
   const projectEl = h("h2", { class: "ins-project" });
@@ -39,6 +42,32 @@ export function createInspector(opts: { onClose(): void; onFocus(workerId: strin
   const moodEl = h("div", { class: "ins-mood", attrs: { hidden: true } });
   const hostSlot = h("span", { class: "ins-host" });
   const metaList = h("dl", { class: "ins-meta" });
+  const runList = h("div", { class: "ins-runs", attrs: { hidden: true } });
+  let lastRuns = "";
+  function showRuns(w: Worker) {
+    const runs = opts.runs(w);
+    runList.hidden = runs.length < 2;
+    if (runList.hidden) { lastRuns = ""; runList.replaceChildren(); return; }
+    const rows = runs.map(run => {
+      const c = run.orchestration?.provider === "multica" ? run.orchestration : null;
+      const state = statusOf(run.status, run.category).word;
+      const detail = [c?.workflowName || c?.workflowStatus, run.tool || state].filter(Boolean).join(" · ");
+      return { id: run.workerId, title: [c?.issue || run.project, c?.issueTitle].filter(Boolean).join(" · "),
+        detail: [c?.taskId.slice(0, 8), detail].filter(Boolean).join(" · ") };
+    });
+    const key = JSON.stringify([w.workerId, rows]);
+    if (key === lastRuns) return;
+    lastRuns = key;
+    const focused = runList.contains(document.activeElement) ? document.activeElement?.getAttribute("data-run") : null;
+    runList.replaceChildren(h("span", { class: "panel-label", text: `${rows.length} active runs` }));
+    for (const row of rows) {
+      const button = h("button", { attrs: { type: "button", "data-run": row.id, "aria-pressed": String(row.id === w.workerId) },
+        on: { click: () => opts.onRun(row.id) } },
+        h("strong", { text: row.title }), h("span", { text: row.detail }));
+      runList.append(button);
+      if (focused === row.id) button.focus({ preventScroll: true });
+    }
+  }
   const calls = h("b", { text: "0" });
   const tokens = h("b", { text: "0" });
   const files = h("b", { text: "0" });
@@ -70,6 +99,7 @@ export function createInspector(opts: { onClose(): void; onFocus(workerId: strin
       h("div", { class: "ins-title" }, h("div", { class: "ins-agent-row" }, agentEl, internChip, hostSlot), projectEl),
       h("div", { class: "ins-actions" }, focusBtn, closeBtn),
     ),
+    runList,
     moodEl,
     h("div", { class: "ins-status" }, dot, statusWord, statusWhat),
     planReviewEl,
@@ -110,7 +140,8 @@ export function createInspector(opts: { onClose(): void; onFocus(workerId: strin
     const sleeping = waitingAgentName(w.workerId);
     const multica = w.orchestration?.provider === "multica" || sleeping;
     setText(agentEl, sleeping ? "Multica" : agentName(w.agent));
-    setText(projectEl, sleeping ?? (multica ? personName(w.workerId) : w.parentId ? w.role || "intern" : w.project));
+    setText(projectEl, sleeping ?? (multica ? (w.parentId ? w.role : w.multicaAgentName) || personName(w.workerId) : w.parentId ? w.role || "intern" : w.project));
+    showRuns(w);
     internChip.hidden = !w.parentId;
     const st = statusOf(w.status, w.category);
     dot.dataset.activity = st.activity;
@@ -136,6 +167,7 @@ export function createInspector(opts: { onClose(): void; onFocus(workerId: strin
     } else moodEl.hidden = true;
     meta([
       ["project", multica || w.parentId ? w.project : undefined],
+      ["issue title", workflow?.issueTitle, workflow?.issueTitle],
       ["Multica agent", multica ? w.multicaAgentName ?? (!w.parentId ? w.role : undefined) : undefined],
       ["host", remote ? hostLabel(remote) : undefined],
       ["model", w.model],
@@ -145,7 +177,7 @@ export function createInspector(opts: { onClose(): void; onFocus(workerId: strin
       ["team role", w.orchestration?.role],
       ["squad", w.orchestration?.provider === "multica" ? w.orchestration.teamId : undefined],
       ["parent task", w.orchestration?.provider === "multica" ? w.orchestration.parentTaskId : undefined],
-      ["run", w.orchestration?.runId ? truncateMiddle(w.orchestration.runId, 34) : undefined, w.orchestration?.runId],
+      [workflow ? "squad / issue" : "run", w.orchestration?.runId ? truncateMiddle(w.orchestration.runId, 34) : undefined, w.orchestration?.runId],
       ["task", w.orchestration?.taskId ? truncateMiddle(w.orchestration.taskId, 34) : undefined, w.orchestration?.taskId],
       ["dispatch", w.orchestration?.dispatchId ? truncateMiddle(w.orchestration.dispatchId, 34) : undefined, w.orchestration?.dispatchId],
       ["issue", w.orchestration?.issue ? truncateMiddle(w.orchestration.issue, 34) : undefined, w.orchestration?.issue],

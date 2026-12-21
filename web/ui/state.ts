@@ -42,6 +42,14 @@ export interface HostSummary {
   offline: boolean;
 }
 
+// A task is the unit of history and accounting. Only the drawing shares a desk.
+export function deskKey(w?: WorkerState): string | undefined {
+  const c = w?.orchestration;
+  if (!w?.workspaceId || w.agent !== 'omp' || w.parentId || w.nativeKind === 'sub' ||
+      c?.provider !== 'multica' || !c.agentId) return;
+  return JSON.stringify([w.workspaceId, c.agentId]);
+}
+
 const HISTORY = 12;
 /** Events an agent sends through MCP alongside its work; they never change what it is doing. */
 const SIGNALS = new Set<EventKind>(["status", "shout", "celebrate", "usage", "plan", "meeting"]);
@@ -145,6 +153,8 @@ export class OfficeModel {
     if (!w && !ending && !announcesOnly) {
       w = this.make({
         workerId: e.workerId,
+        workspaceId: e.workspaceId,
+        nativeKind: e.nativeKind,
         parentId: e.parentId,
         agent: e.agent,
         project: e.project,
@@ -176,6 +186,8 @@ export class OfficeModel {
     if (!w) return change;
 
     if (e.project) w.project = e.project;
+    if (e.workspaceId) w.workspaceId = e.workspaceId;
+    if (e.nativeKind) w.nativeKind = e.nativeKind;
     if (e.cwd) w.cwd = e.cwd;
     if (e.model) w.model = e.model;
     if (e.plan !== undefined) w.plan = e.plan;
@@ -227,9 +239,59 @@ export class OfficeModel {
     return id ? this.workers.get(id) : undefined;
   }
 
+  runsAtDesk(w?: Worker): Worker[] {
+    const key = deskKey(w);
+    if (!key) return w ? [w] : [];
+    return [...this.workers.values()].filter(run => deskKey(run) === key);
+  }
+
+  deskId(id: string): string {
+    return this.runsAtDesk(this.get(id))[0]?.workerId ?? id;
+  }
+
+  // Snapshots and live events must map helpers to the same seat. Leave their
+  // actual parent IDs intact in the model, inspector, feed and observer.
+  deskSnapshot(source: Snapshot): Snapshot {
+    const workers: WorkerState[] = [];
+    for (const w of this.workers.values()) {
+      const runs = this.runsAtDesk(w);
+      if (runs[0] !== w) continue;
+      if (runs.length > 1 && w.orchestration?.provider === 'multica') {
+        workers.push({ ...w, orchestration: { ...w.orchestration, deskRuns: runs.length },
+          toolCalls: runs.reduce((n, r) => n + r.toolCalls, 0) });
+      } else workers.push(w.parentId ? { ...w, parentId: this.deskId(w.parentId) } : w);
+    }
+    return { ...source, workers };
+  }
+
+  deskEvent(e: OfficeEvent, change: Change, previousDesk: string): OfficeEvent {
+    if (e.parentId) return { ...e, parentId: this.deskId(e.parentId) };
+    const runs = this.runsAtDesk(change.worker);
+    const owner = runs[0];
+    if (!owner || owner.orchestration?.provider !== 'multica' || !deskKey(owner)) return e;
+    const orchestration = { ...owner.orchestration, deskRuns: runs.length };
+    if (change.left) {
+      // The first task can finish before its siblings. Transfer the existing
+      // desk to the next task rather than making the entire family leave.
+      return { seq: e.seq, ts: e.ts, kind: 'session_start', agent: owner.agent,
+        project: owner.project, host: owner.host, placement: owner.placement, orchestration,
+        workerId: owner.workerId, multicaAgentName: owner.multicaAgentName,
+        replaces: previousDesk !== owner.workerId ? previousDesk : undefined };
+    }
+    if (runs.length === 1) return e;
+    return { ...e, workerId: owner.workerId, project: owner.project, host: owner.host,
+      placement: owner.placement, orchestration };
+  }
+
   byAgent(): Record<AgentKind, number> {
     const out = Object.fromEntries(Object.keys(BRAND).map((k) => [k, 0])) as Record<AgentKind, number>;
-    for (const w of this.workers.values()) out[w.agent] = (out[w.agent] ?? 0) + 1;
+    const seen = new Set<string>();
+    for (const w of this.workers.values()) {
+      const key = deskKey(w);
+      if (key && seen.has(key)) continue;
+      if (key) seen.add(key);
+      out[w.agent] = (out[w.agent] ?? 0) + 1;
+    }
     return out;
   }
 

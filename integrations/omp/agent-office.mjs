@@ -135,9 +135,10 @@ export default function activate(pi, dependencies = {}) {
     emit('plan', ctx, { planReview: state });
   }
   function refreshWorkflow(ctx) {
+    // The standalone observer gets issue status from this task's read-only lookup.
     if (process.env.AGENT_OFFICE_WORKFLOW_SOURCE === 'multica') return;
     const issueId = multicaTask?.coordination?.issueId;
-    if (!issueId || workflowPending || Date.now() - workflowLastAttempt < 15_000) return;
+    if (!issueId || ctx.agent?.kind === 'sub' || workflowPending || Date.now() - workflowLastAttempt < 15_000) return;
     workflowLastAttempt = Date.now(); workflowPending = true;
     const generation = startupGeneration;
     void Promise.resolve().then(() => dependencies.readMulticaIssueStatus?.(issueId) ?? readMulticaIssueStatus(issueId, { request: dependencies.request ?? fetch }))

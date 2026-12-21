@@ -1089,6 +1089,29 @@ body.feed-closed .feed-tab {
   opacity: 0.55;
 }
 
+.ins-runs:not([hidden]) {
+  display: grid;
+  gap: 4px;
+  margin: 12px 0;
+  max-height: 210px;
+  overflow: auto;
+}
+.ins-runs button {
+  display: grid;
+  gap: 3px;
+  min-width: 0;
+  padding: 7px 9px;
+  text-align: left;
+  color: var(--fg-2);
+  overflow-wrap: anywhere;
+  cursor: pointer;
+}
+.ins-runs button:hover { background: #ffffff0d; }
+.ins-runs button[aria-pressed="true"] {
+  background: color-mix(in srgb, var(--accent) 12%, transparent);
+  box-shadow: inset 2px 0 var(--accent);
+}
+.ins-runs button span { color: var(--fg-3); font-size: var(--t-xs); }
 .ins-meta {
   display: grid;
   gap: 6px;

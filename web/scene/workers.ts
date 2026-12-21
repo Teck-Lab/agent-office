@@ -46,6 +46,7 @@ export interface Worker {
   cwd?: string;
   model?: string;
   role?: string;
+  multicaAgentName?: string;
   parentId?: string;
   intern: boolean;
   look: Look;
@@ -301,7 +302,7 @@ export class Crew {
     this.layout.setOffline(host.id, down, this.now());
   }
 
-  private spawn(e: Pick<OfficeEvent, "workerId" | "agent" | "project" | "parentId" | "role" | "cwd" | "model" | "host" | "placement" | "orchestration" | "planReview">, now: number, arrive: boolean): Worker {
+  private spawn(e: Pick<OfficeEvent, "workerId" | "agent" | "project" | "parentId" | "role" | "cwd" | "model" | "host" | "placement" | "orchestration" | "planReview" | "multicaAgentName">, now: number, arrive: boolean): Worker {
     const parent = e.parentId ? this.workers.get(e.parentId) : undefined;
     const intern = !!e.parentId;
     const host = e.host ?? parent?.host;
@@ -311,11 +312,13 @@ export class Crew {
       ? this.layout.allocIntern(e.workerId, parent.id, e.agent, e.project, host, now, placement)
       : this.layout.allocMain(e.workerId, e.agent, e.project, host, now, placement, orchestration?.runId?JSON.stringify([e.project,orchestration.runId]):undefined);
     const remote = seat.remote;
-    const seed = hash(e.workerId);
+    const identity = !intern && orchestration?.provider === 'multica' && orchestration.agentId
+      ? orchestration.agentId : e.workerId;
+    const seed = hash(identity);
     const w: Worker = {
       id: e.workerId, agent: e.agent, project: e.project, host, placement, orchestration, remote, cwd: e.cwd, model: e.model, role: e.role, parentId: e.parentId,
       planReview: e.planReview,
-      intern, look: lookFor(e.workerId, e.agent, intern), seed, seat,
+      intern, multicaAgentName: e.multicaAgentName, look: lookFor(identity, e.agent, intern), seed, seat,
       x: seat.x, y: seat.y, dir: "up", path: [], speed: 44, walkDist: 0, walking: false, seated: true, stand: 0,
       act: "thinking", actSince: now, summary: "", summaryAt: 0, pending: null, needsHuman: false, show: null,
       flipReason: "", mood: null, shoutAt: -1e9,
@@ -458,6 +461,7 @@ export class Crew {
     if (e.cwd) w.cwd = e.cwd;
     if (e.model) w.model = e.model;
     if (e.role) w.role = e.role;
+    if (e.multicaAgentName) w.multicaAgentName = e.multicaAgentName;
     switch (e.kind) {
       case "session_start":
         break;
@@ -1092,6 +1096,7 @@ export class Crew {
   }
 
   private drawDesk(g: CanvasRenderingContext2D, key: ArtKey, agent: AgentKind, x: number, y: number, occ: Worker | undefined, seated: boolean, now: number, isometric: boolean) {
+    const runs = occ?.orchestration?.provider === "multica" ? occ.orchestration.deskRuns ?? 1 : 1;
     const scr = occ && this.unavailable(occ) ? "off" : seated || (occ && !occ.leaving && occ.stand > 0) ? this.screenOf(occ, now) : occ && !occ.leaving ? "boot" : "off";
     const screenAgent = occ?.agent ?? agent;
     const typing = !!occ && !this.unavailable(occ) && seated && (occ.act === "edit" || occ.act === "bash" || occ.act === "other" || occ.act === "reply");
@@ -1112,6 +1117,7 @@ export class Crew {
           if (this.preferences.personalDesks) drawPersonalDesk(g, occ, 0, 0);
         });
         model.deck(x + 3, y + 11, h, g => P.trinket(g, occ.trinkets[0], 0, 0, occ.seed, now));
+        if (runs > 1) model.deck(x + 27, y + 10, h, g => P.runPapers(g, 0, 0, runs));
       }
       return;
     }
@@ -1129,9 +1135,10 @@ export class Crew {
     if (occ && !occ.leaving) {
       if(this.preferences.personalDesks)drawPersonalDesk(g,occ,x,y);
       P.trinket(g, occ.trinkets[0], x + 2, y + 8, occ.seed, now);
-      P.trinket(g, occ.trinkets[1], x + 30, y + 8, occ.seed + 1, now);
+      if (runs > 1) P.runPapers(g, x + 27, y + 8, runs);
+      else P.trinket(g, occ.trinkets[1], x + 30, y + 8, occ.seed + 1, now);
       if (occ.stickies) P.stickies(g, mx, my, occ.stickies);
-      if (occ.act === "read" && seated) {
+      if (occ.act === "read" && seated && runs === 1) {
         g.fillStyle = C.white; g.fillRect(x + 25, y + 2, 7, 4);
         g.fillStyle = C.slate4; g.fillRect(x + 28, y + 2, 1, 4); g.fillRect(x + 26, y + 3, 2, 1); g.fillRect(x + 30, y + 3, 1, 1);
       }

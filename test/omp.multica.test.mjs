@@ -16,6 +16,22 @@ test('Multica run role comes from this task, not agent squad membership or host'
   assert.equal(coordinationFromTask(task('private',{restricted:true,squad_id:'squad-1'})),null);
 });
 
+test('office receives only the current agent and safe issue metadata without a plugin', async () => {
+  const env = { MULTICA_AGENT_ID:'owner', MULTICA_TASK_ID:'task', MULTICA_WORKSPACE_ID:'w',
+    MULTICA_SERVER_URL:'https://multica.example', MULTICA_TOKEN:'mat_test-token' };
+  const read = extra => readMulticaTask({env, request:async () => ({ok:true, json:async () => [
+    task('task', {agent_id:'owner', issue_identifier:'APP-1', issue_title:'Check\n build',
+      description:'private', issue_description:'private', ...extra}),
+  ]})});
+  const result = await read({});
+  assert.equal(result.coordination.agentId, 'owner');
+  assert.equal(result.coordination.issue, 'APP-1');
+  assert.equal(result.coordination.issueTitle, 'Check build');
+  assert.doesNotMatch(JSON.stringify(result), /private|mat_test/);
+  assert.equal(await read({agent_id:'other'}), null);
+  assert.equal(await read({restricted:true}), null);
+});
+
 test('task lookup selects the exact active task and keeps the task token local', async () => {
   let called;
   const result=await readMulticaTask({

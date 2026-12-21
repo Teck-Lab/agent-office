@@ -1,6 +1,12 @@
 # Multica + OMP: local Agent Office observer
 
-The [Multica plugin](MULTICA-PLUGIN.md) can supply CI, waiting agents, and plan approval notices beside the OMP runtime events.
+The standalone web office needs the OMP extension and a watch-only observer. Each active OMP task reports directly to the observer without the Multica plugin or its signed bridge.
+
+## Multiple runs at one desk
+
+Runs with the same workspace and Multica agent ID share one desk. A stack of documents and the count beside the name show concurrent runs. Select the agent, then choose a run to see its issue, stage, model, tools and usage. Helpers keep their owning run. Separate agents with identical names stay separate. Workers without a confirmed identity keep individual seats.
+
+The extension reads the current task and issue with its task-scoped credential. It sends a short issue title and identifier for unrestricted tasks. Only grant viewer access to people authorized to see all reported projects. The observer doesn't inherit Multica's per-issue access rules. Leave `AGENT_OFFICE_WORKFLOW_SOURCE` unset for standalone operation. This view covers active reporting sessions. Queued work, uninstrumented workers and future wakeups require a separate source of data.
 
 Agent Office is an observer service. Multica continues to own agent execution. The OMP extension reports events to Office and its bundled MCP server offers `office_status`, `office_peers`, `office_shout`, `office_celebrate`, and `office_flip`. These tools only update or read the Office display.
 

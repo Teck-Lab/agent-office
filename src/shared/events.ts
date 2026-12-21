@@ -43,6 +43,10 @@ export interface OrcaCoordination {
 }
 export interface MulticaCoordination {
   provider: "multica";
+  agentId?: string;
+  issueTitle?: string;
+  /** Browser-only count, computed from visible roots and never accepted from a producer. */
+  deskRuns?: number;
   role: "solo" | "leader" | "member";
   /** A squad and issue scoped key, shared by related turns. */
   runId?: string;
@@ -76,11 +80,15 @@ export function cleanOrchestration(value: unknown): Coordination | null {
   if (v.provider === "multica") {
     if (typeof v.role !== "string" || !MULTICA_ROLES.has(v.role) || typeof v.taskId !== "string" || !ORCA_ID.test(v.taskId)) return null;
     const out: MulticaCoordination = { provider: "multica", role: v.role as MulticaCoordination["role"], taskId: v.taskId };
-    for (const key of ["runId", "teamId", "parentTaskId", "issueId", "dispatchId"] as const) {
+    for (const key of ["agentId", "runId", "teamId", "parentTaskId", "issueId", "dispatchId"] as const) {
       if (v[key] !== undefined) {
         if (typeof v[key] !== "string" || !ORCA_ID.test(v[key])) return null;
         out[key] = v[key];
       }
+    }
+    if (out.issueId && typeof v.issue === "string" && ORCA_ID.test(v.issue)) out.issue = v.issue;
+    if (out.issueId && typeof v.issueTitle === "string" && v.issueTitle.length <= 64 && !/[\x00-\x1f\x7f]/.test(v.issueTitle)) {
+      out.issueTitle = v.issueTitle;
     }
     if (v.workflowStatus !== undefined) {
       if (typeof v.workflowStatus !== "string" || !ORCA_ID.test(v.workflowStatus)) return null;

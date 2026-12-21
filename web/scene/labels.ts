@@ -318,10 +318,12 @@ export function drawLabels(g: CanvasRenderingContext2D, crew: Crew, cam: Camera,
     const moodText = mood ? asciiOnly(mood.text) || (mood.emoji ? "" : mood.text) : "";
     const multica = w.agent === "omp" && w.orchestration?.provider === "multica";
     const sleeper = waitingAgentName(w.id);
-    let name = sleeper ?? (multica ? personName(w.id) : w.intern ? (w.role || "intern") : SHORT[w.agent] ?? BRAND[w.agent]?.name ?? w.agent);
+    const runs = !w.intern && w.orchestration?.provider === "multica" ? w.orchestration.deskRuns ?? 1 : 1;
+    let name = sleeper ?? (multica ? (w.intern ? w.role : w.multicaAgentName) || personName(w.id) : w.intern ? (w.role || "intern") : SHORT[w.agent] ?? BRAND[w.agent]?.name ?? w.agent);
     if ((sel || hov) && !multica && !sleeper) name = `${w.intern ? name : BRAND[w.agent]?.name ?? name}${w.model ? " · " + shortModel(w.model) : ""}`;
     const showMood = !!mood && !flipping;
-    const label = showMood && !sel && !hov ? fit(FONT(), moodText, 30 * 6) : fit(FONT(), name, sel || hov ? 40 * 6 : 16 * 6);
+    const label = runs > 1 ? `${fit(FONT(), name, (sel || hov ? 30 : 15) * 6)} x${runs}`
+      : showMood && !sel && !hov ? fit(FONT(), moodText, 30 * 6) : fit(FONT(), name, sel || hov ? 40 * 6 : 16 * 6);
     const emojiPx = Math.round(9 * fs);
     const lead = showMood && mood!.emoji && !sel && !hov ? emojiPx + fs * 2 : 7 * fs + 3 * fs;
     const tw = label ? textW(label, fs) : 0;
@@ -329,9 +331,9 @@ export function drawLabels(g: CanvasRenderingContext2D, crew: Crew, cam: Camera,
     const tagH = lineH + pad + (showMood ? fs * 2 : 0);
     const zoomedIn = 74 * z > 520;
     // remote pods mix agents, so their people carry a name tag when there is room
-    const wantTag = !flipping && (vip || showMood || (!folded(w) && (sleeper || ((w.intern || w.remote) && !crowded) || zoomedIn)));
+    const wantTag = !flipping && (vip || runs > 1 || showMood || (!folded(w) && (sleeper || ((w.intern || w.remote || multica) && !crowded) || zoomedIn)));
     if (wantTag && (vip || spent < budget)) {
-      const lift = (w.needsHuman || (w.seated && w.act === "thinking" && !mood)) ? 20 * z : 4 * z;
+      const lift = (w.needsHuman || (w.seated && w.act === "thinking" && !mood)) ? (runs > 1 ? 16 : 20) * z : 4 * z;
       const ty = Math.round(hy - tagH - lift);
       const cands: Box[] = [0, -1, 1, -2].map((k) => inZone(w, {
         x: inX(hx - tagW / 2 + (k === -2 ? 0 : k * tagW * 0.55), tagW),
